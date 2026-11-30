@@ -9,6 +9,7 @@ import * as importacaoApi from '../../api/importacao'
 import * as regrasApi from '../../api/regras'
 import * as transferenciasApi from '../../api/transferencias'
 import * as faturasCartaoApi from '../../api/faturasCartao'
+import { ApiError } from '../../api/client'
 import type { ContaBancaria, LancamentoExtrato, Categorias, ContaProvisionada, ResumoImportacao } from '../../types'
 import { addDays, todayISO } from '../../utils/format'
 
@@ -506,6 +507,28 @@ test('conta Cartão de crédito: confirmar importação envia banco, vencimento 
     dataVencimentoFatura: '2026-11-10',
     competenciaFatura: '2026-11',
   })))
+})
+
+// Money Vision (reteste 22/11): a importação recusada diz quais linhas ficaram de fora e por quê.
+test('importação recusada mostra as linhas que não entraram com o motivo de cada uma', async () => {
+  vi.mocked(contasBancariasApi.listarContasBancarias).mockResolvedValue([contaCartao])
+  vi.mocked(contasBancariasApi.obterExtratoConta).mockResolvedValue([])
+  vi.mocked(importacaoApi.previewExtrato).mockResolvedValue(mockResumoImportacao())
+  vi.mocked(faturasCartaoApi.listarBancosCartao).mockResolvedValue([])
+  vi.mocked(importacaoApi.importarExtrato).mockRejectedValue(new ApiError('DADOS_INVALIDOS',
+    'Nenhuma linha nova para importar: 1 já importada(s).', undefined,
+    [{ data: '2026-09-29', descricao: 'Loja A - Parcela 2/5', valor: -50, motivo: 'Duplicata', detalhe: 'já importada: "Loja A - Parcela 2/5" em 06/11/2026' }] as never))
+  const user = userEvent.setup()
+  renderPagina()
+
+  await selecionarArquivo(new File(['conteudo'], 'fatura.csv', { type: 'text/csv' }))
+  await user.type(await screen.findByPlaceholderText('Ex.: Nubank'), 'Nubank')
+  const grupoVencimento = screen.getByText('Vencimento').closest('.inp-group') as HTMLElement
+  await user.type(within(grupoVencimento).getByDisplayValue(''), '2026-11-06')
+  await user.click(screen.getByRole('button', { name: /Importar 2 transação/ }))
+
+  expect(await screen.findByText('Não entraram: 1 já importada(s)')).toBeInTheDocument()
+  expect(screen.getByText(/Loja A - Parcela 2\/5 · .* — já importada: "Loja A - Parcela 2\/5" em 06\/11\/2026/)).toBeInTheDocument()
 })
 
 test('conta ContaCorrente: modal de importação não pede campos de fatura', async () => {

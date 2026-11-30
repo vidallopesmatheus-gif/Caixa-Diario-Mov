@@ -51,7 +51,7 @@ public class CorrigirDataParcelasServiceTests
         Assert.Equal(1, resultado.ItensEncontrados);
         var item = Assert.Single(resultado.Itens);
         Assert.Equal(new DateOnly(2026, 4, 1), item.DataAntiga);
-        Assert.Equal(new DateOnly(2026, 10, 13), item.DataNova);
+        Assert.Equal(new DateOnly(2026, 10, 20), item.DataNova); // vencimento (regime de caixa)
         Assert.Equal(0, resultado.ContasRecalculadas);
 
         // Nada foi gravado.
@@ -61,7 +61,7 @@ public class CorrigirDataParcelasServiceTests
     }
 
     [Fact]
-    public async Task CorrigirAsync_ComConfirmar_MoveOItemParaODiaDoFechamentoEDevolveOSaldo()
+    public async Task CorrigirAsync_ComConfirmar_MoveOItemParaOVencimentoEDevolveOSaldo()
     {
         var conta = CriarCartao(saldoInicial: 0m);
         var faturaId = Guid.NewGuid();
@@ -98,15 +98,16 @@ public class CorrigirDataParcelasServiceTests
         Assert.Equal(0m, registroAntigo.SaldoFinal); // -100 + 100 devolvido
 
         Assert.NotNull(registroNovoCriado);
-        Assert.Equal(new DateOnly(2026, 10, 13), registroNovoCriado!.Data);
+        Assert.Equal(new DateOnly(2026, 10, 20), registroNovoCriado!.Data);
         var itemMovido = Assert.Single(registroNovoCriado.Saidas);
         Assert.Equal(itemId, itemMovido.Id);
         Assert.Equal(new DateOnly(2026, 4, 1), itemMovido.DataCompraOriginal);
         Assert.Equal(-100m, registroNovoCriado.SaldoFinal); // 0 (saldoInicial) - 100
     }
 
+    // Reteste 22/11: a regra vale pra todas as parcelas, inclusive a 1/N.
     [Fact]
-    public async Task CorrigirAsync_PrimeiraParcela_NuncaConta()
+    public async Task CorrigirAsync_PrimeiraParcela_TambemVaiProVencimento()
     {
         var conta = CriarCartao();
         var faturaId = Guid.NewGuid();
@@ -127,7 +128,7 @@ public class CorrigirDataParcelasServiceTests
 
         var resultado = await _sut.CorrigirAsync(confirmar: false);
 
-        Assert.Equal(0, resultado.ItensEncontrados);
+        Assert.Equal(new DateOnly(2026, 8, 10), Assert.Single(resultado.Itens).DataNova);
     }
 
     [Fact]
@@ -143,8 +144,8 @@ public class CorrigirDataParcelasServiceTests
         };
         var registro = new RegistroDiario
         {
-            // Já está no dia do fechamento — nada a corrigir.
-            Id = Guid.NewGuid(), ClienteId = conta.ClienteId, ContaBancariaId = conta.Id, Data = new DateOnly(2026, 8, 30),
+            // Já está no dia do vencimento — nada a corrigir.
+            Id = Guid.NewGuid(), ClienteId = conta.ClienteId, ContaBancariaId = conta.Id, Data = new DateOnly(2026, 9, 10),
             Entradas = new(), ContasReceber = new(), ContasPagar = new(), SaldoFinal = -199.16m,
             Saidas = new() { new ItemFinanceiroSaida { Id = Guid.NewGuid(), Descricao = "Trocafone - Parcela 2/10", Valor = 199.16m, FaturaId = faturaId } },
         };

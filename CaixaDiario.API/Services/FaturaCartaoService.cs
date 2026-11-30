@@ -83,6 +83,7 @@ public class FaturaCartaoService : IFaturaCartaoService
 
         var faturas = (await ListarFaturasInternoAsync(conta)).Where(f => f.Status != "Paga").ToList();
         if (faturas.Count == 0) return null;
+        if (EscolherFaturaDoPagamento(faturas, data, valor, null) is { } pelaRegra) return pelaRegra;
 
         // Confirmação de qual fatura é sempre do usuário — isto só pré-seleciona a opção mais
         // provável. Prioriza valor batendo exatamente (duas faturas de bancos diferentes raramente
@@ -194,21 +195,18 @@ public class FaturaCartaoService : IFaturaCartaoService
         if (!contaCartao.Ativa)
             throw new ApiException(400, CodigoRetorno.CONTA_INATIVA, "O cartão deve estar ativo.");
 
-        var contaOrigem = await _contaRepo.ObterPorIdAsync(dto.ContaOrigemId)
-            ?? throw new ApiException(404, CodigoRetorno.REGISTRO_NAO_ENCONTRADO, "Conta bancária não encontrada.");
-        if (contaOrigem.ClienteId != contaCartao.ClienteId)
-            throw new ApiException(403, CodigoRetorno.ACESSO_NEGADO, "Conta bancária não pertence a este cliente.");
+        // Money Vision ("Pagar fatura criou entrada sem saída"): sem conta de origem não há pagamento.
+        var contaOrigem = dto.ContaOrigemId == Guid.Empty ? null : await _contaRepo.ObterPorIdAsync(dto.ContaOrigemId);
+        if (contaOrigem == null || contaOrigem.ClienteId != contaCartao.ClienteId)
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS,
+                "Escolha a conta de onde saiu o pagamento.", "contaOrigemId");
         if (contaOrigem.Tipo == "CartaoCredito")
             throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS,
                 "Escolha uma conta que não seja de cartão para pagar a fatura.", "contaOrigemId");
         if (!contaOrigem.Ativa)
             throw new ApiException(400, CodigoRetorno.CONTA_INATIVA, "A conta de origem deve estar ativa.");
 
-        var faturasDaConta = await ListarFaturasInternoAsync(contaCartao);
-        var fatura = (dto.FaturaId.HasValue
-                ? faturasDaConta.FirstOrDefault(f => f.Id == dto.FaturaId)
-                : faturasDaConta.FirstOrDefault(f => f.Id == null && f.Competencia == dto.Competencia))
-            ?? throw new ApiException(404, CodigoRetorno.REGISTRO_NAO_ENCONTRADO, "Fatura não encontrada.");
+        var fatura = EncontrarFatura(await ListarFaturasInternoAsync(contaCartao), dto.FaturaId, dto.Competencia);
         if (fatura.Status == "Paga")
             throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS, "Esta fatura já está paga.");
 
@@ -301,7 +299,15 @@ public class FaturaCartaoService : IFaturaCartaoService
         // não é uma transação independente. Por isso ela é removida, não só desmarcada.
         var regCartao = await _registroRepo.ObterPorContaEDataAsync(pagamento.ContaCartaoId, pagamento.Data);
         var itemCartao = regCartao?.Entradas.FirstOrDefault(e => e.PagamentoFaturaId == pagamento.Id);
-        if (regCartao != null && itemCartao != null)
+        if (regCartao != null && itemCartao != null && itemCartao.TransferenciaId.HasValue)
+        {
+            // Transferência vinculada à fatura: o dinheiro chegou de verdade — só deixa de abater a fatura.
+            itemCartao.PagamentoFaturaId = null;
+            regCartao.Entradas = new List<ItemFinanceiro>(regCartao.Entradas);
+            regCartao.SalvoEm = DateTime.UtcNow;
+            await _registroRepo.AtualizarAsync(regCartao);
+        }
+        else if (regCartao != null && itemCartao != null)
         {
             regCartao.Entradas = regCartao.Entradas.Where(e => e.Id != itemCartao.Id).ToList();
             regCartao.SaldoFinal -= itemCartao.Valor;
@@ -317,7 +323,7 @@ public class FaturaCartaoService : IFaturaCartaoService
         if (transacao != null) await transacao.CommitAsync();
 
         await _auditService.LogAsync(pagamento.ClienteId, usuarioLogadoId, "PagamentoFatura", "Desvincular",
-            pagamento.Id.ToString(), JsonSerializer.Serialize(pagamento), null);
+            pagamento.Id.ToString(), JsonSerializer.Serialize(MapToDto(pagamento, string.Empty, string.Empty)), null);
     }
 
     // Item 9 + Money Vision ("Conquistei → Cartão parcelado duplica a compra"): compra parcelada
@@ -486,44 +492,433 @@ public class FaturaCartaoService : IFaturaCartaoService
     // transferência pro cartão cujo valor bate com o saldo devedor restante, e vincula sem criar
     // nenhum lançamento novo (a transferência já existe e já afetou o saldo — só passa a contar
     // pro total desta fatura). Nunca decide sozinho se houver mais de uma candidata.
-    public async Task<bool> AutoVincularPagamentoPorTransferenciaAsync(Guid contaCartaoId, Guid faturaId)
+    public async Task<bool> AutoVincularPagamentoPorTransferenciaAsync(Guid contaCartaoId, Guid faturaId) =>
+        (await AutoVincularPagamentosAsync(contaCartaoId)).Contains(faturaId);
+
+    // Cada transferência pro cartão ainda sem fatura vai pra fatura que a regra do vencimento
+    // escolher (EscolherFaturaDoPagamento). Nunca cria lançamento; ambíguo fica como está.
+    public async Task<List<Guid>> AutoVincularPagamentosAsync(Guid contaCartaoId)
     {
         var contaCartao = await ObterCartaoOuFalharAsync(contaCartaoId);
-        var fatura = (await _faturaRepo.ListarPorContaAsync(contaCartaoId)).FirstOrDefault(f => f.Id == faturaId);
-        if (fatura == null) return false;
+        var vinculadas = new List<Guid>();
+        var transferencias = (await _transferenciaRepo.ListarPorClienteAsync(contaCartao.ClienteId) ?? new())
+            .Where(t => t.ContaDestinoId == contaCartaoId).OrderBy(t => t.Data).ToList();
+        var nomesContas = new Dictionary<Guid, string?>();
 
-        var faturasCalculadas = await ListarFaturasInternoAsync(contaCartao);
-        var estaFatura = faturasCalculadas.FirstOrDefault(f => f.Id == faturaId);
-        if (estaFatura == null || estaFatura.SaldoDevedor <= ToleranciaQuitacao) return false;
+        foreach (var transferencia in transferencias)
+        {
+            var registro = await _registroRepo.ObterPorContaEDataAsync(contaCartaoId, transferencia.Data);
+            var item = registro?.Entradas.FirstOrDefault(e => e.TransferenciaId == transferencia.Id && !e.PagamentoFaturaId.HasValue);
+            if (registro == null || item == null) continue;
 
-        var fechamento = fatura.DataFechamento ?? fatura.DataVencimento.AddMonths(-1);
-        var janelaFim = fatura.DataVencimento.AddDays(10);
+            if (!nomesContas.TryGetValue(transferencia.ContaOrigemId, out var nomeOrigem))
+                nomesContas[transferencia.ContaOrigemId] = nomeOrigem = (await _contaRepo.ObterPorIdAsync(transferencia.ContaOrigemId))?.Nome;
+            var abertas = (await ListarFaturasInternoAsync(contaCartao)).Where(f => f.SaldoDevedor > ToleranciaQuitacao);
+            var fatura = EscolherFaturaDoPagamento(abertas, transferencia.Data, item.Valor, nomeOrigem);
+            if (fatura == null) continue;
 
-        var transferencias = (await _transferenciaRepo.ListarPorClienteAsync(contaCartao.ClienteId))
-            .Where(t => t.ContaDestinoId == contaCartaoId && t.Data >= fechamento && t.Data <= janelaFim
-                && Math.Abs(t.Valor - estaFatura.SaldoDevedor) <= ToleranciaQuitacao)
-            .ToList();
-        if (transferencias.Count != 1) return false; // nenhuma ou ambígua — não decide sozinho
+            await VincularEntradaDoCartaoAsync(contaCartao, registro, item, transferencia.ContaOrigemId, fatura.Competencia, fatura.Id);
+            vinculadas.Add(fatura.Id!.Value);
+        }
+        return vinculadas;
+    }
 
-        var transferencia = transferencias[0];
-        var registro = await _registroRepo.ObterPorContaEDataAsync(contaCartaoId, transferencia.Data);
-        var item = registro?.Entradas.FirstOrDefault(e => e.TransferenciaId == transferencia.Id && !e.PagamentoFaturaId.HasValue);
-        if (registro == null || item == null) return false;
+    // Pagamento já vinculado a uma fatura que a regra do vencimento não escolheria (ex.: +1.890,70
+    // de 05/11 na Nubank 2026-09, que vence em 28/09) passa pra fatura certa — se houver uma só.
+    public async Task<List<(PagamentoFatura Pagamento, string De, string Para)>> ReapontarPagamentosAsync(Guid contaCartaoId, bool confirmar)
+    {
+        var contaCartao = await ObterCartaoOuFalharAsync(contaCartaoId);
+        var mudancas = new List<(PagamentoFatura, string, string)>();
+        foreach (var pagamento in (await _pagamentoRepo.ListarPorContaCartaoAsync(contaCartaoId)).Where(p => p.FaturaId.HasValue).OrderBy(p => p.Data).ToList())
+        {
+            var registros = (await _registroRepo.ListarPorContaAsync(contaCartaoId)).Where(r => !r.Excluido).ToList();
+            var outros = (await _pagamentoRepo.ListarPorContaCartaoAsync(contaCartaoId)).Where(p => p.Id != pagamento.Id).ToList();
+            var semEste = CalcularFaturas(contaCartao, registros, outros, await _faturaRepo.ListarPorContaAsync(contaCartaoId), DataLocalHelper.Hoje());
+            var atual = semEste.FirstOrDefault(f => f.Id == pagamento.FaturaId);
+            if (atual != null && pagamento.Data >= atual.DataVencimento.AddDays(-5) && pagamento.Data <= atual.DataVencimento.AddDays(10))
+                continue; // já está numa fatura do ciclo certo
 
+            var nomeOrigem = (await _contaRepo.ObterPorIdAsync(pagamento.ContaOrigemId))?.Nome;
+            var certa = EscolherFaturaDoPagamento(semEste, pagamento.Data, pagamento.ValorPago, nomeOrigem);
+            if (certa == null || certa.Id == pagamento.FaturaId) continue;
+
+            mudancas.Add((pagamento, $"{atual?.Banco} {pagamento.Competencia}".Trim(), $"{certa.Banco} {certa.Competencia}".Trim()));
+            if (!confirmar) continue;
+            await MoverPagamentoParaFaturaAsync(contaCartao, pagamento, certa);
+        }
+        return mudancas;
+    }
+
+    private async Task MoverPagamentoParaFaturaAsync(ContaBancaria contaCartao, PagamentoFatura pagamento, FaturaCartaoDto fatura)
+    {
+        var competenciaAntiga = pagamento.Competencia;
+        pagamento.FaturaId = fatura.Id;
+        pagamento.Competencia = fatura.Competencia;
+        await _pagamentoRepo.AtualizarAsync(pagamento);
+
+        // A descrição gerada pelo app ("Pagamento fatura 2026-09") acompanha a fatura nova.
+        foreach (var contaId in new[] { pagamento.ContaCartaoId, pagamento.ContaOrigemId })
+        {
+            var registro = await _registroRepo.ObterPorContaEDataAsync(contaId, pagamento.Data);
+            if (registro == null) continue;
+            var alterou = false;
+            foreach (var e in registro.Entradas.Where(e => e.PagamentoFaturaId == pagamento.Id && e.Descricao.Contains(competenciaAntiga)))
+            { e.Descricao = e.Descricao.Replace(competenciaAntiga, fatura.Competencia); alterou = true; }
+            foreach (var sd in registro.Saidas.Where(sd => sd.PagamentoFaturaId == pagamento.Id && sd.Descricao.Contains(competenciaAntiga)))
+            { sd.Descricao = sd.Descricao.Replace(competenciaAntiga, fatura.Competencia); alterou = true; }
+            if (!alterou) continue;
+            registro.Entradas = new List<ItemFinanceiro>(registro.Entradas);
+            registro.Saidas = new List<ItemFinanceiroSaida>(registro.Saidas);
+            registro.SalvoEm = DateTime.UtcNow;
+            await _registroRepo.AtualizarAsync(registro);
+        }
+    }
+
+    // Money Vision ("fatura 'Não informado' 2026-09"): define o banco de uma fatura. A fatura
+    // virtual (compras sem fatura real) vira uma fatura real daquele banco. Se o banco já tem a
+    // fatura do mesmo mês, as duas viram uma.
+    public async Task DefinirBancoAsync(Guid contaCartaoId, DefinirBancoFaturaDto dto, Guid usuarioLogadoId, string perfil)
+    {
+        var contaCartao = await ObterCartaoOuFalharAsync(contaCartaoId);
+        VerificarAcesso(contaCartao.ClienteId, usuarioLogadoId, perfil);
+        if (string.IsNullOrWhiteSpace(dto.Banco))
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS, "Informe o banco da fatura.", "banco");
+        var banco = dto.Banco.Trim();
+        var faturas = await _faturaRepo.ListarPorContaAsync(contaCartaoId);
+
+        Fatura fatura;
+        if (dto.FaturaId.HasValue)
+        {
+            fatura = faturas.FirstOrDefault(f => f.Id == dto.FaturaId)
+                ?? throw new ApiException(404, CodigoRetorno.REGISTRO_NAO_ENCONTRADO, "Fatura não encontrada.");
+            fatura.Banco = banco;
+            await _faturaRepo.AtualizarAsync(fatura);
+        }
+        else
+        {
+            var virtual_ = EncontrarFatura(await ListarFaturasInternoAsync(contaCartao), null, dto.Competencia);
+            fatura = await _faturaRepo.AdicionarAsync(new Fatura
+            {
+                Id = Guid.NewGuid(), ClienteId = contaCartao.ClienteId, ContaBancariaId = contaCartaoId, Banco = banco,
+                Competencia = virtual_.Competencia, DataFechamento = virtual_.DataFechamento, DataVencimento = virtual_.DataVencimento,
+                CriadoEm = DateTime.UtcNow,
+            });
+            foreach (var registro in (await _registroRepo.ListarPorContaAsync(contaCartaoId)).Where(r => !r.Excluido))
+            {
+                var compras = registro.Saidas.Where(sd => !sd.FaturaId.HasValue && sd.TipoCusto != LancamentoFiltro.TipoPagamentoFatura
+                    && ObterCompetencia(registro.Data, contaCartao.DiaFechamento) == virtual_.Competencia).ToList();
+                if (compras.Count == 0) continue;
+                foreach (var c in compras) c.FaturaId = fatura.Id;
+                registro.Saidas = new List<ItemFinanceiroSaida>(registro.Saidas);
+                registro.SalvoEm = DateTime.UtcNow;
+                await _registroRepo.AtualizarAsync(registro);
+            }
+            foreach (var p in (await _pagamentoRepo.ListarPorContaCartaoAsync(contaCartaoId)).Where(p => !p.FaturaId.HasValue && p.Competencia == virtual_.Competencia))
+            {
+                p.FaturaId = fatura.Id;
+                await _pagamentoRepo.AtualizarAsync(p);
+            }
+        }
+
+        var mesma = faturas.FirstOrDefault(f => f.Id != fatura.Id && MesmoBanco(f.Banco, banco)
+            && (f.Competencia == fatura.Competencia
+                || (f.DataVencimento.Year, f.DataVencimento.Month) == (fatura.DataVencimento.Year, fatura.DataVencimento.Month)));
+        if (mesma != null) await MesclarFaturasAsync(contaCartaoId, mesma.Id, fatura.Id);
+
+        await _auditService.LogAsync(contaCartao.ClienteId, usuarioLogadoId, "Fatura", "DefinirBanco",
+            (mesma ?? fatura).Id.ToString(), null, JsonSerializer.Serialize(new { banco, dto.Competencia }));
+    }
+
+    // Núcleo do vínculo de uma transferência que já chegou no cartão: nenhum lançamento novo, nenhum
+    // saldo muda — a entrada só passa a contar pro pago da fatura.
+    private async Task<PagamentoFatura> VincularEntradaDoCartaoAsync(
+        ContaBancaria contaCartao, RegistroDiario registro, ItemFinanceiro item, Guid contaOrigemId, string competencia, Guid? faturaId)
+    {
         var pagamentoId = Guid.NewGuid();
         item.PagamentoFaturaId = pagamentoId;
         registro.Entradas = new List<ItemFinanceiro>(registro.Entradas);
         registro.SalvoEm = DateTime.UtcNow;
         await _registroRepo.AtualizarAsync(registro);
 
-        await _pagamentoRepo.AdicionarAsync(new PagamentoFatura
+        return await _pagamentoRepo.AdicionarAsync(new PagamentoFatura
         {
-            Id = pagamentoId, ClienteId = contaCartao.ClienteId, ContaCartaoId = contaCartaoId,
-            ContaOrigemId = transferencia.ContaOrigemId, Competencia = fatura.Competencia, FaturaId = fatura.Id,
+            Id = pagamentoId, ClienteId = contaCartao.ClienteId, ContaCartaoId = contaCartao.Id,
+            ContaOrigemId = contaOrigemId, Competencia = competencia, FaturaId = faturaId,
             ValorPago = item.Valor, Data = registro.Data, CriadoEm = DateTime.UtcNow,
         });
+    }
+
+    public async Task<PagamentoFaturaDto> VincularPagamentoExistenteAsync(
+        Guid contaCartaoId, VincularPagamentoExistenteDto dto, Guid usuarioLogadoId, string perfil)
+    {
+        var contaCartao = await ObterCartaoOuFalharAsync(contaCartaoId);
+        VerificarAcesso(contaCartao.ClienteId, usuarioLogadoId, perfil);
+        var fatura = EncontrarFatura(await ListarFaturasInternoAsync(contaCartao), dto.FaturaId, dto.Competencia);
+
+        var registro = await _registroRepo.ObterPorContaEDataAsync(contaCartaoId, dto.Data);
+        var item = registro?.Entradas.FirstOrDefault(e => e.Id == dto.LancamentoId)
+            ?? throw new ApiException(404, CodigoRetorno.REGISTRO_NAO_ENCONTRADO, "Lançamento não encontrado.");
+        if (item.PagamentoFaturaId.HasValue)
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS, "Este pagamento já está vinculado a uma fatura.");
+        var transferencia = item.TransferenciaId.HasValue ? await _transferenciaRepo.ObterPorIdAsync(item.TransferenciaId.Value) : null;
+        if (transferencia == null)
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS,
+                "Só dá para vincular um pagamento que saiu de outra conta (transferência para o cartão).");
+
+        var pagamento = await VincularEntradaDoCartaoAsync(contaCartao, registro!, item, transferencia.ContaOrigemId, fatura.Competencia, fatura.Id);
+        var contaOrigem = await _contaRepo.ObterPorIdAsync(transferencia.ContaOrigemId);
+        var resultado = MapToDto(pagamento, contaCartao.Nome, contaOrigem?.Nome ?? string.Empty);
+        await _auditService.LogAsync(contaCartao.ClienteId, usuarioLogadoId, "PagamentoFatura", "Vincular",
+            pagamento.Id.ToString(), null, JsonSerializer.Serialize(resultado));
+        return resultado;
+    }
+
+    public async Task<PagamentoFaturaDto> InformarOrigemPagamentoAsync(
+        Guid pagamentoId, InformarOrigemPagamentoDto dto, Guid usuarioLogadoId, string perfil)
+    {
+        var pagamento = await _pagamentoRepo.ObterPorIdAsync(pagamentoId)
+            ?? throw new ApiException(404, CodigoRetorno.PAGAMENTO_FATURA_NAO_ENCONTRADO, "Pagamento não encontrado.");
+        VerificarAcesso(pagamento.ClienteId, usuarioLogadoId, perfil);
+        var contaCartao = await ObterCartaoOuFalharAsync(pagamento.ContaCartaoId);
+        var contaOrigem = dto.ContaOrigemId == Guid.Empty ? null : await _contaRepo.ObterPorIdAsync(dto.ContaOrigemId);
+        if (contaOrigem == null || contaOrigem.ClienteId != pagamento.ClienteId || contaOrigem.Tipo == "CartaoCredito")
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS, "Escolha a conta de onde saiu o pagamento.", "contaOrigemId");
+        if (!await SemOrigemAsync(pagamento))
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS, "Este pagamento já tem conta de origem.");
+
+        await using var transacao = _context.Database.IsRelational()
+            ? await _context.Database.BeginTransactionAsync()
+            : null;
+
+        var vizinha = (await _registroRepo.ListarPorContaAsync(contaOrigem.Id))
+            .Where(r => !r.Excluido && Math.Abs(r.Data.DayNumber - pagamento.Data.DayNumber) <= 3
+                && r.Saidas.Any(sd => SaidaSoltaDoMesmoValor(sd, pagamento.ValorPago)))
+            .OrderBy(r => Math.Abs(r.Data.DayNumber - pagamento.Data.DayNumber)).FirstOrDefault();
+        if (vizinha != null && vizinha.Data != pagamento.Data)
+            await MoverLadoDoCartaoAsync(pagamento, pagamento.ContaOrigemId, vizinha.Data);
+        var (regOrigem, novo) = await RegistroDiaHelper.ResolverOuCriarAsync(_registroRepo, contaOrigem, pagamento.Data);
+        var existente = regOrigem.Saidas.FirstOrDefault(s => SaidaSoltaDoMesmoValor(s, pagamento.ValorPago));
+        if (existente != null)
+        {
+            // O dinheiro já tinha saído (o extrato trouxe a linha): só reata.
+            MarcarComoPagamento(existente, pagamento.Id);
+            regOrigem.Saidas = new List<ItemFinanceiroSaida>(regOrigem.Saidas);
+        }
+        else
+        {
+            regOrigem.Saidas = new List<ItemFinanceiroSaida>(regOrigem.Saidas)
+            {
+                new()
+                {
+                    Id = Guid.NewGuid(), Descricao = $"Pagamento fatura {pagamento.Competencia} — {contaCartao.Nome}",
+                    Valor = pagamento.ValorPago, Categoria = "Pagamento de fatura", TipoCusto = LancamentoFiltro.TipoPagamentoFatura,
+                    PagamentoFaturaId = pagamento.Id,
+                },
+            };
+            regOrigem.SaldoFinal -= pagamento.ValorPago;
+        }
+        regOrigem.SalvoEm = DateTime.UtcNow;
+        await RegistroDiaHelper.PersistirAsync(_registroRepo, regOrigem, novo);
+        if (existente == null)
+        {
+            var registrosDaOrigem = await _registroRepo.ListarPorContaAsync(contaOrigem.Id);
+            await RegistroService.RecalcularDiasSeguintesAsync(_registroRepo, contaOrigem.Id, pagamento.Data, regOrigem.SaldoFinal, registrosDaOrigem);
+        }
+
+        var antes = JsonSerializer.Serialize(new { pagamento.ContaOrigemId });
+        pagamento.ContaOrigemId = contaOrigem.Id;
+        await _pagamentoRepo.AtualizarAsync(pagamento);
+        if (transacao != null) await transacao.CommitAsync();
+
+        var resultado = MapToDto(pagamento, contaCartao.Nome, contaOrigem.Nome);
+        await _auditService.LogAsync(pagamento.ClienteId, usuarioLogadoId, "PagamentoFatura", "InformarOrigem",
+            pagamento.Id.ToString(), antes, JsonSerializer.Serialize(resultado));
+        return resultado;
+    }
+
+    public async Task<bool> ExcluirPagamentoAsync(Guid pagamentoId, Guid usuarioLogadoId, string perfil)
+    {
+        var pagamento = await _pagamentoRepo.ObterPorIdAsync(pagamentoId);
+        if (pagamento == null) return false;
+        VerificarAcesso(pagamento.ClienteId, usuarioLogadoId, perfil);
+
+        await using var transacao = _context.Database.IsRelational()
+            ? await _context.Database.BeginTransactionAsync()
+            : null;
+
+        foreach (var (contaId, saida) in new[] { (pagamento.ContaOrigemId, true), (pagamento.ContaCartaoId, false) })
+        {
+            var registro = await _registroRepo.ObterPorContaEDataAsync(contaId, pagamento.Data);
+            if (registro == null) continue;
+            decimal efeito;
+            if (saida)
+            {
+                var item = registro.Saidas.FirstOrDefault(s => s.PagamentoFaturaId == pagamento.Id);
+                if (item == null) continue;
+                if (item.FitId != null)
+                {
+                    // Linha que veio do extrato existe no banco: só deixa de ser pagamento de fatura.
+                    item.PagamentoFaturaId = null;
+                    item.TipoCusto = null;
+                    item.Categoria = string.Empty;
+                    item.PendenteCategorizacao = true;
+                    registro.Saidas = new List<ItemFinanceiroSaida>(registro.Saidas);
+                    efeito = 0m;
+                }
+                else
+                {
+                    registro.Saidas = registro.Saidas.Where(s => s.Id != item.Id).ToList();
+                    efeito = item.Valor;
+                }
+            }
+            else
+            {
+                var item = registro.Entradas.FirstOrDefault(e => e.PagamentoFaturaId == pagamento.Id);
+                if (item == null || item.TransferenciaId.HasValue) continue; // ponta de transferência: o TransferenciaService cuida
+                registro.Entradas = registro.Entradas.Where(e => e.Id != item.Id).ToList();
+                efeito = -item.Valor;
+            }
+            registro.SaldoFinal += efeito;
+            registro.SalvoEm = DateTime.UtcNow;
+            await _registroRepo.AtualizarAsync(registro);
+            var registrosDaConta = await _registroRepo.ListarPorContaAsync(contaId);
+            await RegistroService.RecalcularDiasSeguintesAsync(_registroRepo, contaId, registro.Data, registro.SaldoFinal, registrosDaConta);
+        }
+
+        await _pagamentoRepo.RemoverAsync(pagamento);
+        if (transacao != null) await transacao.CommitAsync();
+
+        await _auditService.LogAsync(pagamento.ClienteId, usuarioLogadoId, "PagamentoFatura", "Exclusao",
+            pagamento.Id.ToString(), JsonSerializer.Serialize(MapToDto(pagamento, string.Empty, string.Empty)), null);
         return true;
     }
+
+    public async Task JuntarFaturasAsync(Guid contaCartaoId, JuntarFaturasDto dto, Guid usuarioLogadoId, string perfil)
+    {
+        var contaCartao = await ObterCartaoOuFalharAsync(contaCartaoId);
+        VerificarAcesso(contaCartao.ClienteId, usuarioLogadoId, perfil);
+        var faturas = await _faturaRepo.ListarPorContaAsync(contaCartaoId);
+        var manter = faturas.FirstOrDefault(f => f.Id == dto.FaturaMantidaId);
+        var remover = faturas.FirstOrDefault(f => f.Id == dto.FaturaRemovidaId);
+        if (manter == null || remover == null || manter.Id == remover.Id)
+            throw new ApiException(404, CodigoRetorno.REGISTRO_NAO_ENCONTRADO, "Fatura não encontrada.");
+        if (!MesmoBanco(manter.Banco, remover.Banco))
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS, "Só dá para juntar faturas do mesmo banco.");
+
+        await MesclarFaturasAsync(contaCartaoId, manter.Id, remover.Id);
+        await AutoVincularPagamentoPorTransferenciaAsync(contaCartaoId, manter.Id);
+        await _auditService.LogAsync(contaCartao.ClienteId, usuarioLogadoId, "Fatura", "Juntar",
+            manter.Id.ToString(), JsonSerializer.Serialize(new { remover.Id, remover.Competencia }), null);
+    }
+
+    // Compras e pagamentos da removida passam pra mantida; a removida some.
+    public async Task MesclarFaturasAsync(Guid contaCartaoId, Guid faturaMantidaId, Guid faturaRemovidaId)
+    {
+        var remover = await _faturaRepo.ObterPorIdAsync(faturaRemovidaId);
+        if (remover == null) return;
+
+        foreach (var registro in (await _registroRepo.ListarPorContaAsync(contaCartaoId)).Where(r => r.Saidas.Any(s => s.FaturaId == faturaRemovidaId)))
+        {
+            foreach (var item in registro.Saidas.Where(s => s.FaturaId == faturaRemovidaId))
+                item.FaturaId = faturaMantidaId;
+            registro.Saidas = new List<ItemFinanceiroSaida>(registro.Saidas);
+            registro.SalvoEm = DateTime.UtcNow;
+            await _registroRepo.AtualizarAsync(registro);
+        }
+        foreach (var pagamento in (await _pagamentoRepo.ListarPorContaCartaoAsync(contaCartaoId)).Where(p => p.FaturaId == faturaRemovidaId))
+        {
+            pagamento.FaturaId = faturaMantidaId;
+            await _pagamentoRepo.AtualizarAsync(pagamento);
+        }
+        await _faturaRepo.RemoverAsync(remover);
+    }
+
+    public async Task<List<PagamentoFatura>> ListarPagamentosSemOrigemAsync(Guid contaCartaoId)
+    {
+        var semOrigem = new List<PagamentoFatura>();
+        foreach (var pagamento in await _pagamentoRepo.ListarPorContaCartaoAsync(contaCartaoId))
+            if (await SemOrigemAsync(pagamento)) semOrigem.Add(pagamento);
+        return semOrigem;
+    }
+
+    // Reata quando a saída do mesmo valor está solta numa conta do cliente (até 3 dias de
+    // diferença, uma só). Sem ela, não apaga: o usuário diz na tela de onde saiu ou exclui.
+    public async Task<bool> RepararPagamentoSemOrigemAsync(PagamentoFatura pagamento)
+    {
+        var contas = (await _contaRepo.ListarPorClienteAsync(pagamento.ClienteId)).Where(c => c.Tipo != "CartaoCredito").ToList();
+        var candidatas = new List<(RegistroDiario Registro, ItemFinanceiroSaida Saida, ContaBancaria Conta)>();
+        foreach (var conta in contas)
+            foreach (var registro in (await _registroRepo.ListarPorContaAsync(conta.Id))
+                         .Where(r => !r.Excluido && Math.Abs(r.Data.DayNumber - pagamento.Data.DayNumber) <= 3))
+                candidatas.AddRange(registro.Saidas.Where(sd => SaidaSoltaDoMesmoValor(sd, pagamento.ValorPago)).Select(sd => (registro, sd, conta)));
+        if (candidatas.Count != 1) return false;
+
+        var (regOrigem, perdida, contaOrigem) = candidatas[0];
+        MarcarComoPagamento(perdida, pagamento.Id);
+        regOrigem.Saidas = new List<ItemFinanceiroSaida>(regOrigem.Saidas);
+        regOrigem.SalvoEm = DateTime.UtcNow;
+        await _registroRepo.AtualizarAsync(regOrigem);
+
+        if (pagamento.ContaOrigemId != contaOrigem.Id || pagamento.Data != regOrigem.Data)
+            await MoverLadoDoCartaoAsync(pagamento, contaOrigem.Id, regOrigem.Data);
+        return true;
+    }
+
+    // O pagamento passa a valer na data/conta da saída real; a entrada no cartão acompanha a data.
+    private async Task MoverLadoDoCartaoAsync(PagamentoFatura pagamento, Guid contaOrigemId, DateOnly data)
+    {
+        if (pagamento.Data != data)
+        {
+            var antes = await _registroRepo.ObterPorContaEDataAsync(pagamento.ContaCartaoId, pagamento.Data);
+            var entrada = antes?.Entradas.FirstOrDefault(e => e.PagamentoFaturaId == pagamento.Id);
+            var contaCartao = await _contaRepo.ObterPorIdAsync(pagamento.ContaCartaoId);
+            if (antes != null && entrada != null && contaCartao != null)
+            {
+                antes.Entradas = antes.Entradas.Where(e => e.Id != entrada.Id).ToList();
+                antes.SalvoEm = DateTime.UtcNow;
+                await _registroRepo.AtualizarAsync(antes);
+                var (depois, novo) = await RegistroDiaHelper.ResolverOuCriarAsync(_registroRepo, contaCartao, data);
+                depois.Entradas = new List<ItemFinanceiro>(depois.Entradas) { entrada };
+                depois.SalvoEm = DateTime.UtcNow;
+                await RegistroDiaHelper.PersistirAsync(_registroRepo, depois, novo);
+                await RegistroService.RecalcularContaInteiraAsync(_registroRepo, contaCartao.Id, contaCartao.SaldoInicial);
+            }
+        }
+        pagamento.ContaOrigemId = contaOrigemId;
+        pagamento.Data = data;
+        await _pagamentoRepo.AtualizarAsync(pagamento);
+    }
+
+    // Sem origem = a entrada no cartão existe, não é ponta de transferência e nenhuma saída na conta
+    // de origem carrega o mesmo pagamento. Sem a entrada no cartão não há dinheiro aparecendo.
+    private async Task<bool> SemOrigemAsync(PagamentoFatura pagamento)
+    {
+        var regCartao = await _registroRepo.ObterPorContaEDataAsync(pagamento.ContaCartaoId, pagamento.Data);
+        var entrada = regCartao?.Entradas.FirstOrDefault(e => e.PagamentoFaturaId == pagamento.Id);
+        if (entrada == null || entrada.TransferenciaId.HasValue) return false;
+        var regOrigem = await _registroRepo.ObterPorContaEDataAsync(pagamento.ContaOrigemId, pagamento.Data);
+        return regOrigem == null || regOrigem.Excluido || !regOrigem.Saidas.Any(s => s.PagamentoFaturaId == pagamento.Id);
+    }
+
+    private static bool SaidaSoltaDoMesmoValor(ItemFinanceiroSaida s, decimal valor) =>
+        !s.TransferenciaId.HasValue && !s.PagamentoFaturaId.HasValue && Math.Abs(s.Valor - valor) <= ToleranciaQuitacao;
+
+    private static void MarcarComoPagamento(ItemFinanceiroSaida s, Guid pagamentoId)
+    {
+        s.PagamentoFaturaId = pagamentoId;
+        s.TipoCusto = LancamentoFiltro.TipoPagamentoFatura;
+        s.Categoria = "Pagamento de fatura";
+        s.PendenteCategorizacao = false;
+    }
+
+    private static bool MesmoBanco(string a, string b) =>
+        string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    private static FaturaCartaoDto EncontrarFatura(List<FaturaCartaoDto> faturas, Guid? faturaId, string competencia) =>
+        (faturaId.HasValue
+            ? faturas.FirstOrDefault(f => f.Id == faturaId)
+            : faturas.FirstOrDefault(f => f.Id == null && f.Competencia == competencia))
+        ?? throw new ApiException(404, CodigoRetorno.REGISTRO_NAO_ENCONTRADO, "Fatura não encontrada.");
 
     // Money Vision: "parcelamentos que já existem não aparecem" (item 5) — "Procurar parcelamentos".
     // Compras importadas ANTES da detecção de parcelamento existir nunca ganharam ParcelamentoId
@@ -614,7 +1009,17 @@ public class FaturaCartaoService : IFaturaCartaoService
         var registros = (await _registroRepo.ListarPorContaAsync(contaCartao.Id)).Where(r => !r.Excluido).ToList();
         var pagamentos = await _pagamentoRepo.ListarPorContaCartaoAsync(contaCartao.Id);
         var faturas = await _faturaRepo.ListarPorContaAsync(contaCartao.Id);
-        return CalcularFaturas(contaCartao, registros, pagamentos, faturas, DataLocalHelper.Hoje());
+        var semOrigem = new List<PagamentoFatura>();
+        foreach (var pagamento in pagamentos)
+            if (await SemOrigemAsync(pagamento)) semOrigem.Add(pagamento);
+
+        var resultado = CalcularFaturas(contaCartao, registros, pagamentos.Except(semOrigem).ToList(), faturas, DataLocalHelper.Hoje());
+        foreach (var p in semOrigem)
+        {
+            var fatura = resultado.FirstOrDefault(f => p.FaturaId.HasValue ? f.Id == p.FaturaId : f.Id == null && f.Competencia == p.Competencia);
+            fatura?.PagamentosSemOrigem.Add(new PagamentoSemOrigemDto { PagamentoId = p.Id, Data = p.Data, Valor = p.ValorPago });
+        }
+        return resultado;
     }
 
     // Extraído de ListarFaturasInternoAsync pra reuso fora deste service (item 4 da rodada "Visão
@@ -632,6 +1037,11 @@ public class FaturaCartaoService : IFaturaCartaoService
     {
         var comprasPorFaturaId = new Dictionary<Guid, (decimal Total, int Qtd)>();
         var comprasVirtuaisPorCompetencia = new Dictionary<string, (decimal Total, int Qtd)>();
+        // Money Vision ("estorno não abate a fatura"): total = compras − estornos/créditos da fatura.
+        var estornosPorFaturaId = registrosDaConta
+            .SelectMany(r => r.Entradas.Where(EhEstornoDaFatura))
+            .GroupBy(e => e.FaturaId!.Value)
+            .ToDictionary(g => g.Key, g => (Total: g.Sum(e => e.Valor), Qtd: g.Count()));
 
         foreach (var r in registrosDaConta)
         {
@@ -660,13 +1070,15 @@ public class FaturaCartaoService : IFaturaCartaoService
 
         var resultado = new List<FaturaCartaoDto>();
 
-        var idsComMovimento = comprasPorFaturaId.Keys.Union(pagoPorFaturaId.Keys).Distinct();
+        var idsComMovimento = comprasPorFaturaId.Keys.Union(pagoPorFaturaId.Keys).Union(estornosPorFaturaId.Keys).Distinct();
         foreach (var faturaId in idsComMovimento)
         {
             var fatura = faturasReaisDaConta.FirstOrDefault(f => f.Id == faturaId);
             if (fatura == null) continue; // pagamento órfão (fatura real removida) — não deveria acontecer, mas não quebra a listagem.
 
-            var (total, qtd) = comprasPorFaturaId.GetValueOrDefault(faturaId, (0m, 0));
+            var (compras, qtd) = comprasPorFaturaId.GetValueOrDefault(faturaId, (0m, 0));
+            var (estornos, qtdEstornos) = estornosPorFaturaId.GetValueOrDefault(faturaId, (0m, 0));
+            var total = Math.Max(0m, compras - estornos);
             var pago = pagoPorFaturaId.GetValueOrDefault(faturaId, 0m);
             // Sem DataFechamento informado, aproxima pelo mês anterior ao vencimento (mesma relação
             // de 1 mês usada em ObterDatasCiclo pro grupo virtual).
@@ -682,6 +1094,8 @@ public class FaturaCartaoService : IFaturaCartaoService
                 ValorPago = pago,
                 SaldoDevedor = Math.Max(0m, total - pago),
                 QuantidadeCompras = qtd,
+                QuantidadeEstornos = qtdEstornos,
+                ValorEstornos = estornos,
                 Status = CalcularStatus(hoje, fechamento, total, pago),
             });
         }
@@ -707,8 +1121,55 @@ public class FaturaCartaoService : IFaturaCartaoService
             });
         }
 
+        var entradasSoltas = registrosDaConta
+            .SelectMany(r => r.Entradas.Where(e => e.TransferenciaId.HasValue && !e.PagamentoFaturaId.HasValue).Select(e => (r.Data, Item: e)))
+            .ToList();
+        foreach (var f in resultado.Where(f => f.Status is "Fechada" or "Parcial"))
+        {
+            f.PagamentosExistentes = entradasSoltas
+                .Where(e => e.Data >= f.DataFechamento && e.Data <= f.DataVencimento.AddDays(10)
+                    && (ValorParecido(e.Item.Valor, f.SaldoDevedor) || ValorParecido(e.Item.Valor, f.ValorTotal)))
+                .OrderBy(e => Math.Abs(e.Item.Valor - f.SaldoDevedor))
+                .Select(e => new PagamentoExistenteDto { LancamentoId = e.Item.Id, Data = e.Data, Valor = e.Item.Valor, Descricao = e.Item.Descricao })
+                .ToList();
+        }
+
         return resultado.OrderByDescending(f => f.DataVencimento).ToList();
     }
+
+    private static bool EhEstornoDaFatura(ItemFinanceiro e) =>
+        e.FaturaId.HasValue && !e.TransferenciaId.HasValue && !e.PagamentoFaturaId.HasValue
+        && e.TipoCusto != LancamentoFiltro.TipoPagamentoFatura;
+
+    // Money Vision ("pagamento ligado à fatura errada"): o pagamento é da fatura cujo VENCIMENTO
+    // está mais perto da data dele (de 5 dias antes a 10 depois) e cujo saldo devedor bate com o
+    // valor. Fatura do mesmo banco da conta de origem tem preferência. Empate → não decide.
+    public static FaturaCartaoDto? EscolherFaturaDoPagamento(
+        IEnumerable<FaturaCartaoDto> faturas, DateOnly data, decimal valor, string? nomeContaOrigem)
+    {
+        var candidatas = faturas.Where(f => f.Id.HasValue
+                && data >= f.DataVencimento.AddDays(-5) && data <= f.DataVencimento.AddDays(10)
+                && Math.Abs(f.SaldoDevedor - valor) <= ToleranciaQuitacao)
+            .ToList();
+        var doMesmoBanco = candidatas.Where(f => MesmoBancoDaConta(f.Banco, nomeContaOrigem)).ToList();
+        if (doMesmoBanco.Count > 0) candidatas = doMesmoBanco;
+
+        var ordenadas = candidatas.OrderBy(f => Math.Abs(f.DataVencimento.DayNumber - data.DayNumber)).ToList();
+        if (ordenadas.Count == 0) return null;
+        if (ordenadas.Count > 1 && Math.Abs(ordenadas[0].DataVencimento.DayNumber - data.DayNumber)
+                == Math.Abs(ordenadas[1].DataVencimento.DayNumber - data.DayNumber))
+            return null;
+        return ordenadas[0];
+    }
+
+    private static bool MesmoBancoDaConta(string? banco, string? nomeConta) =>
+        !string.IsNullOrWhiteSpace(banco) && !string.IsNullOrWhiteSpace(nomeConta)
+        && (nomeConta.Contains(banco.Trim(), StringComparison.OrdinalIgnoreCase)
+            || banco.Contains(nomeConta.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    // "Valor parecido": até 5% de diferença (juros, tarifa, arredondamento do banco).
+    private static bool ValorParecido(decimal valor, decimal alvo) =>
+        alvo > ToleranciaQuitacao && Math.Abs(valor - alvo) <= Math.Max(0.01m, alvo * 0.05m);
 
     private static string CalcularStatus(DateOnly hoje, DateOnly fechamento, decimal total, decimal pago)
     {

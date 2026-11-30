@@ -18,6 +18,13 @@ public static class LancamentoFiltro
     // cartão (ver FaturaCartaoService) — a despesa já foi reconhecida na compra, então o pagamento
     // da fatura não pode contar de novo, senão duplica no DRE.
     public const string TipoPagamentoFatura = "PagamentoFatura";
+
+    // Linha "Pagamento recebido" do arquivo da fatura: paga a fatura anterior, não é estorno.
+    public static bool PareceRecebimentoDePagamento(string descricao)
+    {
+        var upper = descricao.ToUpperInvariant();
+        return upper.Contains("PAGAMENTO") || upper.Contains("PAGTO");
+    }
     // Money Vision — Bloco 3: linha sintética de acerto de saldo (ex.: descrição "saldo" lançada
     // manualmente pra bater o extrato do banco) — nunca é receita/despesa real, nunca entra no
     // DRE nem nas médias, mesmo que tenha sido categorizada (ex.: "Devoluções") antes desta correção.

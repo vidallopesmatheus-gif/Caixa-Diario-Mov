@@ -471,9 +471,9 @@ public class ImportacaoServiceTests
         _contaRepoMock.Setup(r => r.ObterPorIdAsync(contaId)).ReturnsAsync(CriarConta(contaId, clienteId, tipo: "CartaoCredito"));
         ConfigurarSemHistoricoOuRegistros(contaId);
 
-        RegistroDiario? criado = null;
+        var criados = new List<RegistroDiario>();
         _registroRepoMock.Setup(r => r.AdicionarAsync(It.IsAny<RegistroDiario>()))
-            .Callback<RegistroDiario>(r => criado = r).ReturnsAsync((RegistroDiario r) => r);
+            .Callback<RegistroDiario>(criados.Add).ReturnsAsync((RegistroDiario r) => r);
 
         var csv = "Data;Descricao;Valor\n26/07/2026;Trocafone - Parcela 1/10;100,00\n26/07/2026;Apple.Com/Bill;30,00\n";
         var arquivo = CriarArquivoTexto("fatura.csv", csv);
@@ -481,21 +481,21 @@ public class ImportacaoServiceTests
         await _sut.ImportarArquivoAsync(contaId, clienteId, "cliente", arquivo, null, null,
             banco: "Nubank", dataVencimentoFatura: new DateOnly(2026, 8, 10));
 
-        var parcelada = criado!.Saidas.Single(s => s.Descricao == "Trocafone - Parcela 1/10");
+        var saidas = criados.SelectMany(r => r.Saidas).ToList();
+        var parcelada = saidas.Single(s => s.Descricao == "Trocafone - Parcela 1/10");
         Assert.Equal(1, parcelada.NumeroParcela);
         Assert.Equal(10, parcelada.TotalParcelas);
 
-        var naoParcelada = criado.Saidas.Single(s => s.Descricao == "Apple.Com/Bill");
+        var naoParcelada = saidas.Single(s => s.Descricao == "Apple.Com/Bill");
         Assert.Null(naoParcelada.NumeroParcela);
         Assert.Null(naoParcelada.TotalParcelas);
     }
 
-    // Money Vision: "data da parcela vs. competência" (reteste 28/10) — parcela com numero > 1 é
-    // cobrança DESTA fatura, nunca uma transação na data embutida na descrição (a da compra
-    // original, meses antes). A data do lançamento vira a de fechamento/vencimento da fatura, e a
-    // original fica só em DataCompraOriginal, pra exibição.
+    // Money Vision (regime de caixa, reteste 22/11): parcela é cobrança DESTA fatura — o
+    // lançamento cai no VENCIMENTO (quando o dinheiro sai), nunca no fechamento nem na data da
+    // compra original; a original fica em DataCompraOriginal, pra exibição.
     [Fact]
-    public async Task ImportarArquivoAsync_ParcelaComNumeroMaiorQueUm_ReancoraParaFechamentoDaFaturaEPreservaDataOriginal()
+    public async Task ImportarArquivoAsync_ParcelaComNumeroMaiorQueUm_VaiProVencimentoDaFaturaEPreservaDataOriginal()
     {
         var contaId = Guid.NewGuid();
         var clienteId = Guid.NewGuid();
@@ -513,14 +513,15 @@ public class ImportacaoServiceTests
             banco: "C6", dataVencimentoFatura: new DateOnly(2026, 10, 20), dataFechamentoFatura: new DateOnly(2026, 10, 13));
 
         var registro = Assert.Single(registrosCriados);
-        Assert.Equal(new DateOnly(2026, 10, 13), registro.Data); // fechamento, nunca 01/04
+        Assert.Equal(new DateOnly(2026, 10, 20), registro.Data); // vencimento, nunca 01/04 nem o fechamento
         var item = Assert.Single(registro.Saidas);
         Assert.Equal(new DateOnly(2026, 4, 1), item.DataCompraOriginal);
     }
 
-    // numero == 1: a parcela 1 É a compra acontecendo de verdade neste ciclo — nunca reancorada.
+    // A regra vale pra todas as parcelas, inclusive a 1/N ("MercadoLivre parcela 1/6" do Bradesco
+    // ficava na data da compra enquanto as outras iam pra fatura).
     [Fact]
-    public async Task ImportarArquivoAsync_PrimeiraParcela_NuncaReancoraNemPreencheDataCompraOriginal()
+    public async Task ImportarArquivoAsync_PrimeiraParcela_VaiProVencimentoEGuardaADataDaCompra()
     {
         var contaId = Guid.NewGuid();
         var clienteId = Guid.NewGuid();
@@ -538,9 +539,9 @@ public class ImportacaoServiceTests
             banco: "Nubank", dataVencimentoFatura: new DateOnly(2026, 8, 10));
 
         var registro = Assert.Single(registrosCriados);
-        Assert.Equal(new DateOnly(2026, 7, 26), registro.Data);
+        Assert.Equal(new DateOnly(2026, 8, 10), registro.Data);
         var item = Assert.Single(registro.Saidas);
-        Assert.Null(item.DataCompraOriginal);
+        Assert.Equal(new DateOnly(2026, 7, 26), item.DataCompraOriginal);
     }
 
     // Rodada de ajustes "parcelamentos": a compra parcelada detectada aciona a resolução/criação do

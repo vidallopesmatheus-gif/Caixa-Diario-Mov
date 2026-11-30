@@ -2,7 +2,7 @@ import { apiFetch } from './client'
 import { mapLinhaDiagnostico, mapPonto } from './conciliacaoSaldo'
 import type {
   ApiResponse, ResumoImportacao, ResultadoImportacao, PendenteCategorizacao, DuplicataManual, DuplicataEntreArquivos,
-  ParcelamentoDetectadoResumo,
+  ParcelamentoDetectadoResumo, LinhaDescartada,
 } from '../types'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -30,6 +30,11 @@ function mapDuplicataManual(raw: any): DuplicataManual {
     descricaoManual: raw.descricaoManual ?? '',
     dataManual: raw.dataManual ?? '',
   }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function mapLinhaDescartada(raw: any): LinhaDescartada {
+  return { data: raw.data, descricao: raw.descricao ?? '', valor: raw.valor ?? 0, motivo: raw.motivo, detalhe: raw.detalhe ?? '' }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -72,6 +77,7 @@ function mapResumo(raw: any): ResumoImportacao {
       : undefined,
     travadoAte: raw.travadoAte ?? undefined,
     linhasEmPeriodoTravado: (raw.linhasEmPeriodoTravado ?? []).map(mapLinhaDiagnostico),
+    linhasDescartadas: (raw.linhasDescartadas ?? []).map(mapLinhaDescartada),
   }
 }
 
@@ -95,7 +101,8 @@ function mapPendente(raw: any): PendenteCategorizacao {
 export const previewExtrato = async (
   contaId: string,
   arquivo: File,
-  opcoes?: { dataInicio?: string; dataFim?: string; inverterSinaisManualmente?: boolean },
+  // Cartão: com o vencimento, a prévia põe as parcelas no mesmo dia em que a importação vai pôr.
+  opcoes?: { dataInicio?: string; dataFim?: string; inverterSinaisManualmente?: boolean; dataVencimentoFatura?: string },
 ): Promise<ResumoImportacao> => {
   const form = new FormData()
   form.append('arquivo', arquivo)
@@ -104,6 +111,7 @@ export const previewExtrato = async (
   if (opcoes?.inverterSinaisManualmente !== undefined) {
     form.append('inverterSinaisManualmente', String(opcoes.inverterSinaisManualmente))
   }
+  if (opcoes?.dataVencimentoFatura) form.append('dataVencimentoFatura', opcoes.dataVencimentoFatura)
   const res = await apiFetch<ApiResponse<unknown>>(
     `/api/contas-bancarias/${contaId}/preview-extrato`,
     { method: 'POST', body: form },
@@ -162,6 +170,8 @@ export const importarExtrato = async (
   return {
     totalImportadas: Number(d.totalImportadas ?? 0),
     totalIgnoradasPeriodoConferido: Number(d.totalIgnoradasPeriodoConferido ?? 0),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    linhasDescartadas: ((d.linhasDescartadas as any[]) ?? []).map(mapLinhaDescartada),
     totalPendentesCategorizacao: Number(d.totalPendentesCategorizacao ?? 0),
     totalCategorizadasPorRegra: Number(d.totalCategorizadasPorRegra ?? 0),
     totalConciliadasTransferencia: Number(d.totalConciliadasTransferencia ?? 0),

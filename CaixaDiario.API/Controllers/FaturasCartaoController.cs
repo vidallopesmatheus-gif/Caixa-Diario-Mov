@@ -53,6 +53,34 @@ public class FaturasCartaoController : ControllerBase
         return Ok(new ApiResponse<PagamentoFaturaDto> { Dados = criado });
     }
 
+    [HttpPost("{contaCartaoId:guid}/vincular-existente")]
+    public async Task<IActionResult> VincularExistente(Guid contaCartaoId, [FromBody] VincularPagamentoExistenteDto dto)
+    {
+        var criado = await _service.VincularPagamentoExistenteAsync(contaCartaoId, dto, ObterUsuarioId(), ObterPerfil());
+        return Ok(new ApiResponse<PagamentoFaturaDto> { Dados = criado });
+    }
+
+    [HttpPost("pagamentos/{id:guid}/origem")]
+    public async Task<IActionResult> InformarOrigem(Guid id, [FromBody] InformarOrigemPagamentoDto dto)
+    {
+        var pagamento = await _service.InformarOrigemPagamentoAsync(id, dto, ObterUsuarioId(), ObterPerfil());
+        return Ok(new ApiResponse<PagamentoFaturaDto> { Dados = pagamento });
+    }
+
+    [HttpPost("{contaCartaoId:guid}/juntar")]
+    public async Task<IActionResult> Juntar(Guid contaCartaoId, [FromBody] JuntarFaturasDto dto)
+    {
+        await _service.JuntarFaturasAsync(contaCartaoId, dto, ObterUsuarioId(), ObterPerfil());
+        return Ok(new ApiResponse<object> { Dados = null });
+    }
+
+    [HttpPost("{contaCartaoId:guid}/definir-banco")]
+    public async Task<IActionResult> DefinirBanco(Guid contaCartaoId, [FromBody] DefinirBancoFaturaDto dto)
+    {
+        await _service.DefinirBancoAsync(contaCartaoId, dto, ObterUsuarioId(), ObterPerfil());
+        return Ok(new ApiResponse<object> { Dados = null });
+    }
+
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> DesvincularPagamento(Guid id)
     {
