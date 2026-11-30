@@ -7,8 +7,8 @@ namespace CaixaDiario.API.Services;
 // Money Vision: "data da parcela vs. competência" (item 2) — migração de reparo pra produção.
 // ImportacaoService.ReancorarParcelasNaFatura já garante isso em toda importação nova, mas as
 // parcelas importadas ANTES da reancoragem existir continuam com a Data da compra original (meses
-// antes da fatura que de fato as cobrou). Move cada uma pro dia de fechamento/vencimento da sua
-// Fatura real, preservando a data antiga em DataCompraOriginal. Mesmo padrão dry-run-por-padrão
+// antes da fatura que de fato as cobrou). Move cada uma (inclusive a 1/N) pro vencimento da sua
+// Fatura real, preservando a data da compra em DataCompraOriginal. Mesmo padrão dry-run-por-padrão
 // das outras migrações: sem confirmar=true, só relatório.
 public class CorrigirDataParcelasService : ICorrigirDataParcelasService
 {
@@ -40,7 +40,7 @@ public class CorrigirDataParcelasService : ICorrigirDataParcelasService
                 foreach (var item in registro.Saidas.Where(s => s.FaturaId.HasValue).ToList())
                 {
                     var parcela = ParcelaDescricaoParser.TentarExtrair(item.Descricao);
-                    if (parcela == null || parcela.Numero <= 1) continue; // só parcela 2+ é cobrança da fatura
+                    if (parcela == null) continue;
 
                     if (!faturasCache.TryGetValue(item.FaturaId!.Value, out var fatura))
                     {
@@ -49,7 +49,8 @@ public class CorrigirDataParcelasService : ICorrigirDataParcelasService
                     }
                     if (fatura == null) continue;
 
-                    var dataEfetiva = fatura.DataFechamento ?? fatura.DataVencimento;
+                    // Regime de caixa: a parcela é paga no vencimento da fatura (inclusive a 1/N).
+                    var dataEfetiva = fatura.DataVencimento;
                     if (registro.Data == dataEfetiva) continue; // já está na data certa
 
                     resultado.Itens.Add(new ItemDataParcelaCorrigidoDto

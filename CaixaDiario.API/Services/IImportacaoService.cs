@@ -12,7 +12,7 @@ public interface IImportacaoService
     /// </summary>
     Task<PreviewImportacaoDto> PreviewAsync(
         Guid contaBancariaId, Guid usuarioLogadoId, string perfil, IFormFile arquivo,
-        DateOnly? dataInicio, DateOnly? dataFim, bool? inverterSinaisManualmente = null);
+        DateOnly? dataInicio, DateOnly? dataFim, bool? inverterSinaisManualmente = null, DateOnly? dataVencimentoFatura = null);
 
     /// <summary>
     /// Lança as transações do arquivo direto no RegistroDiario (afeta saldo na hora).

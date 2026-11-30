@@ -205,10 +205,12 @@ public class ContasBancariasController : ControllerBase
         [FromForm] DateOnly? dataInicio, [FromForm] DateOnly? dataFim,
         // Escape hatch pra conta CartaoCredito quando a detecção automática de sinal erra o
         // formato do arquivo — ver ImportacaoService.NormalizarSinalParaCartao.
-        [FromForm] bool? inverterSinaisManualmente = null)
+        [FromForm] bool? inverterSinaisManualmente = null,
+        // Cartão: com o vencimento, a prévia já põe as parcelas no dia em que a importação vai pôr.
+        [FromForm] DateOnly? dataVencimentoFatura = null)
     {
         var preview = await _importacaoService.PreviewAsync(
-            contaId, ObterUsuarioId(), ObterPerfil(), arquivo, dataInicio, dataFim, inverterSinaisManualmente);
+            contaId, ObterUsuarioId(), ObterPerfil(), arquivo, dataInicio, dataFim, inverterSinaisManualmente, dataVencimentoFatura);
         return Ok(new ApiResponse<PreviewImportacaoDto> { Dados = preview });
     }
 

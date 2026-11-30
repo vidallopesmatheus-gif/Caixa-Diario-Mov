@@ -109,12 +109,77 @@ public class ImportacaoService : IImportacaoService
     // DataOriginal: só preenchida quando Data foi trocada pela data de fechamento/vencimento da
     // fatura (ver ReancorarParcelasNaFatura) — preserva a data real da compra pra exibição.
     private record TransacaoParseada(
-        int Indice, DateOnly Data, decimal Valor, string Descricao, string Tipo, string? FitId, DateOnly? DataOriginal = null);
+        int Indice, DateOnly Data, decimal Valor, string Descricao, string Tipo, string? FitId, DateOnly? DataOriginal = null)
+    {
+        // Data da linha no arquivo — é ela que decide período e duplicata, nunca a data reancorada.
+        public DateOnly DataArquivo => DataOriginal ?? Data;
+    }
+
+    // Money Vision ("parcelas somem quando o 'Até o dia' é anterior à data para onde a parcela é
+    // movida"): prévia e importação decidem as linhas pela MESMA função. O período e a
+    // deduplicação olham a data da linha no arquivo; a parcela só vai pro vencimento depois.
+    private sealed record PlanoImportacao(
+        List<TransacaoParseada> NoPeriodo, HashSet<int> JaImportadas, HashSet<Guid> Casados,
+        List<TransacaoParseada> Novas, List<TransacaoParseada> EmPeriodoTravado, List<LinhaDescartadaDto> Descartadas);
+
+    private static PlanoImportacao Planejar(
+        ContaBancaria conta, List<TransacaoParseada> todas, DateOnly? dataInicio, DateOnly? dataFim,
+        DateOnly? dataVencimentoFatura, List<RegistroDiario> registros, List<TransacaoImportada> historico)
+    {
+        bool NoIntervalo(TransacaoParseada t) =>
+            (!dataInicio.HasValue || t.Data >= dataInicio.Value) && (!dataFim.HasValue || t.Data <= dataFim.Value);
+        var periodo = $"{dataInicio:dd/MM/yyyy}–{dataFim:dd/MM/yyyy}";
+        var descartadas = todas.Where(t => !NoIntervalo(t))
+            .Select(t => Descartada(t, LinhaDescartadaDto.ForaDoPeriodo, $"fora do período {periodo}")).ToList();
+
+        var noPeriodo = todas.Where(NoIntervalo).ToList();
+        if (conta.Tipo == "CartaoCredito" && dataVencimentoFatura.HasValue)
+            noPeriodo = ReancorarParcelasNaFatura(noPeriodo, dataVencimentoFatura.Value);
+
+        var (jaImportadas, casados, casamento) = CasarComRazaoDetalhado(noPeriodo, registros, historico);
+        var itens = registros
+            .SelectMany(r => r.Entradas.Select(e => (e.Id, r.Data, e.Descricao)).Concat(r.Saidas.Select(s => (s.Id, r.Data, s.Descricao))))
+            .GroupBy(i => i.Id).ToDictionary(g => g.Key, g => g.First());
+        foreach (var t in noPeriodo.Where(t => jaImportadas.Contains(t.Indice)))
+        {
+            var detalhe = casamento.TryGetValue(t.Indice, out var id) && itens.TryGetValue(id, out var item)
+                ? $"já importada: \"{item.Descricao}\" em {item.Data:dd/MM/yyyy}"
+                : "já importada antes";
+            descartadas.Add(Descartada(t, LinhaDescartadaDto.Duplicata, detalhe));
+        }
+
+        var todasNovas = noPeriodo.Where(t => !jaImportadas.Contains(t.Indice)).ToList();
+        var emPeriodoTravado = todasNovas.Where(t => PeriodoConferido.Travado(conta, t.Data)).ToList();
+        descartadas.AddRange(emPeriodoTravado.Select(t =>
+            Descartada(t, LinhaDescartadaDto.PeriodoConferido, $"período conferido até {conta.TravadoAte:dd/MM/yyyy}")));
+
+        return new PlanoImportacao(noPeriodo, jaImportadas, casados, todasNovas.Except(emPeriodoTravado).ToList(),
+            emPeriodoTravado, descartadas.OrderBy(d => d.Data).ToList());
+    }
+
+    private static LinhaDescartadaDto Descartada(TransacaoParseada t, string motivo, string detalhe) => new()
+    {
+        Data = t.DataArquivo, Descricao = t.Descricao, Valor = t.Tipo == "Saida" ? -t.Valor : t.Valor, Motivo = motivo, Detalhe = detalhe,
+    };
+
+    private static string ResumoDescartadas(List<LinhaDescartadaDto> descartadas)
+    {
+        var partes = new List<string>();
+        void Parte(string motivo, string texto)
+        {
+            var qtd = descartadas.Count(d => d.Motivo == motivo);
+            if (qtd > 0) partes.Add($"{qtd} {texto}");
+        }
+        Parte(LinhaDescartadaDto.Duplicata, "já importada(s)");
+        Parte(LinhaDescartadaDto.ForaDoPeriodo, "fora do período escolhido");
+        Parte(LinhaDescartadaDto.PeriodoConferido, "no período conferido");
+        return partes.Count == 0 ? "o arquivo não tem linhas" : string.Join(", ", partes);
+    }
 
     // ── Preview (não persiste nada) — resumo agregado, sem listar linha por linha ────────────
     public async Task<PreviewImportacaoDto> PreviewAsync(
         Guid contaBancariaId, Guid usuarioLogadoId, string perfil, IFormFile arquivo,
-        DateOnly? dataInicio, DateOnly? dataFim, bool? inverterSinaisManualmente = null)
+        DateOnly? dataInicio, DateOnly? dataFim, bool? inverterSinaisManualmente = null, DateOnly? dataVencimentoFatura = null)
     {
         var conta = await ObterContaComAcesso(contaBancariaId, usuarioLogadoId, perfil);
         var todasParseadas = ParsearArquivoValidando(arquivo, out var saldosBanco);
@@ -125,22 +190,17 @@ public class ImportacaoService : IImportacaoService
         var dataInicioArquivo = todasParseadas.Min(t => t.Data);
         var dataFimArquivo = todasParseadas.Max(t => t.Data);
 
-        var parseadas = todasParseadas;
-        if (dataInicio.HasValue) parseadas = parseadas.Where(t => t.Data >= dataInicio.Value).ToList();
-        if (dataFim.HasValue) parseadas = parseadas.Where(t => t.Data <= dataFim.Value).ToList();
-
         var registrosAtivos = (await _registroRepo.ListarPorContaAsync(contaBancariaId))
             .Where(r => !r.Excluido)
             .ToList();
         var historico = await _importRepo.ListarPorContaAsync(contaBancariaId);
         var chavesImportadasAntes = ColetarChavesImportadas(historico);
 
-        var (jaImportadas, casados) = CasarComRazao(parseadas, registrosAtivos, historico);
+        var plano = Planejar(conta, todasParseadas, dataInicio, dataFim,
+            conta.Tipo == "CartaoCredito" ? dataVencimentoFatura : null, registrosAtivos, historico);
+        var (parseadas, jaImportadas, casados, novas, emPeriodoTravado) = (plano.NoPeriodo, plano.JaImportadas, plano.Casados, plano.Novas, plano.EmPeriodoTravado);
         var periodos = _periodoExtratoRepo != null ? await _periodoExtratoRepo.ListarPorContaAsync(contaBancariaId) : new List<PeriodoExtrato>();
         var diasComExtratoAntes = ConciliacaoSaldoCalculo.DiasComExtrato(periodos, historico, registrosAtivos);
-        var todasNovas = parseadas.Where(t => !jaImportadas.Contains(t.Indice)).ToList();
-        var emPeriodoTravado = todasNovas.Where(t => PeriodoConferido.Travado(conta, t.Data)).ToList();
-        var novas = todasNovas.Except(emPeriodoTravado).ToList();
         var conciliaveis = IdentificarConciliaveis(novas, registrosAtivos);
 
         var candidatosDuplicata = IdentificarCandidatosDuplicata(
@@ -151,6 +211,7 @@ public class ImportacaoService : IImportacaoService
             TotalEncontradas = parseadas.Count,
             TotalJaImportadas = jaImportadas.Count,
             TotalNovas = novas.Count,
+            LinhasDescartadas = plano.Descartadas,
             TotalConciliarAoImportar = conciliaveis.Count,
             TotalEntradas = novas.Where(t => t.Tipo == "Entrada").Sum(t => t.Valor),
             TotalSaidas = novas.Where(t => t.Tipo == "Saida").Sum(t => t.Valor),
@@ -292,13 +353,16 @@ public class ImportacaoService : IImportacaoService
     // COMPRA original, podendo ser meses antes). A parcela 1 fica como está: é a compra em si,
     // acontecendo de verdade no ciclo desta fatura. DataOriginal só é gravada quando a data muda
     // de verdade — reimportar um arquivo cuja data já bate com dataEfetivaFatura não marca nada.
-    private static List<TransacaoParseada> ReancorarParcelasNaFatura(List<TransacaoParseada> parseadas, DateOnly dataEfetivaFatura) =>
+    // Decisão Money Vision (regime de caixa): TODA parcela, inclusive a 1/N, cai na data de
+    // VENCIMENTO da fatura — é quando o dinheiro sai. A data da compra fica em DataOriginal
+    // (→ DataCompraOriginal, "compra em 29/09").
+    private static List<TransacaoParseada> ReancorarParcelasNaFatura(List<TransacaoParseada> parseadas, DateOnly dataVencimentoFatura) =>
         parseadas.Select(t =>
         {
             if (t.Tipo != "Saida") return t;
             var parcela = ParcelaDescricaoParser.TentarExtrair(t.Descricao);
-            if (parcela == null || parcela.Numero <= 1 || t.Data == dataEfetivaFatura) return t;
-            return t with { Data = dataEfetivaFatura, DataOriginal = t.Data };
+            if (parcela == null || t.Data == dataVencimentoFatura) return t;
+            return t with { Data = dataVencimentoFatura, DataOriginal = t.Data };
         }).ToList();
 
     // Move/atualiza o item manual em vez de criar um novo: mantém Categoria/TipoCusto/vínculos/
@@ -372,18 +436,30 @@ public class ImportacaoService : IImportacaoService
             if (!dataVencimentoFatura.HasValue)
                 throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS, "Informe o vencimento desta fatura.", "dataVencimentoFatura");
 
-            // Money Vision: "data da parcela vs. competência" — a planilha traz a data da COMPRA
-            // original (pode ser meses antes), mas parcela com numero > 1 é, por definição, uma
-            // cobrança DESTA fatura. Reancora pra data de fechamento/vencimento ANTES do filtro de
-            // dataInicio/dataFim (senão uma parcela antiga seria excluída do lote antes de chegar a
-            // ser reancorada) e antes de qualquer dedup (senão uma reimportação nunca reconheceria
-            // "já importada", comparando a data original do arquivo contra a reancorada já salva).
-            var dataEfetivaFatura = dataFechamentoFatura ?? dataVencimentoFatura.Value;
-            parseadas = ReancorarParcelasNaFatura(parseadas, dataEfetivaFatura);
         }
 
-        if (dataInicio.HasValue) parseadas = parseadas.Where(t => t.Data >= dataInicio.Value).ToList();
-        if (dataFim.HasValue) parseadas = parseadas.Where(t => t.Data <= dataFim.Value).ToList();
+        var registros = (await _registroRepo.ListarPorContaAsync(contaBancariaId))
+            .Where(r => !r.Excluido)
+            .ToList();
+        var historico = await _importRepo.ListarPorContaAsync(contaBancariaId);
+        var chavesImportadasAntes = ColetarChavesImportadas(historico);
+
+        var plano = Planejar(conta, parseadas, dataInicio, dataFim, dataVencimentoFatura, registros, historico);
+        parseadas = plano.NoPeriodo;
+        var (jaImportadas, casados, aImportar) = (plano.JaImportadas, plano.Casados, plano.Novas);
+        var ignoradasPeriodoConferido = plano.EmPeriodoTravado.Count;
+        if (aImportar.Count == 0 && ignoradasPeriodoConferido > 0 && opcoesConciliacao.ExcluirAusentes.Count == 0)
+            throw new ApiException(409, CodigoRetorno.PERIODO_CONFERIDO,
+                $"Todas as linhas novas estão no período conferido até {conta.TravadoAte:dd/MM/yyyy} — reabra o período para importá-las.",
+                detalhes: new PeriodoConferidoErroDto(conta.Id, conta.Nome, conta.TravadoAte!.Value, conta.TravadoPorConsultor));
+
+        // Money Vision ("período sobreposto"): reimportar um extrato que já está todo no app ainda
+        // serve pra conciliar o saldo e pra excluir o que sumiu dele — só não há o que lançar.
+        var temConciliacao = saldosBanco.Count > 0 || opcoesConciliacao.SaldoBancoInformado.HasValue || opcoesConciliacao.ExcluirAusentes.Count > 0;
+        if (aImportar.Count == 0 && (conta.Tipo == "CartaoCredito" || !temConciliacao))
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS,
+                $"Nenhuma linha nova para importar: {ResumoDescartadas(plano.Descartadas)}.",
+                detalhes: plano.Descartadas);
 
         // Lote inteiro numa transação só: antes, uma falha no meio da importação (ex.: o próprio
         // bug do parcelamento) deixava a fatura e alguns lançamentos gravados pela metade — uma
@@ -420,29 +496,6 @@ public class ImportacaoService : IImportacaoService
                 });
             }
         }
-
-        var registros = (await _registroRepo.ListarPorContaAsync(contaBancariaId))
-            .Where(r => !r.Excluido)
-            .ToList();
-        var historico = await _importRepo.ListarPorContaAsync(contaBancariaId);
-        var chavesImportadasAntes = ColetarChavesImportadas(historico);
-
-        var (jaImportadas, casados) = CasarComRazao(parseadas, registros, historico);
-        // Período conferido da conta: as linhas novas de lá não entram (a prévia já mostrou quais).
-        var novasNoArquivo = parseadas.Where(t => !jaImportadas.Contains(t.Indice)).ToList();
-        var aImportar = novasNoArquivo.Where(t => !PeriodoConferido.Travado(conta, t.Data)).ToList();
-        var ignoradasPeriodoConferido = novasNoArquivo.Count - aImportar.Count;
-        if (aImportar.Count == 0 && ignoradasPeriodoConferido > 0 && opcoesConciliacao.ExcluirAusentes.Count == 0)
-            throw new ApiException(409, CodigoRetorno.PERIODO_CONFERIDO,
-                $"Todas as linhas novas estão no período conferido até {conta.TravadoAte:dd/MM/yyyy} — reabra o período para importá-las.",
-                detalhes: new PeriodoConferidoErroDto(conta.Id, conta.Nome, conta.TravadoAte!.Value, conta.TravadoPorConsultor));
-
-        // Money Vision ("período sobreposto"): reimportar um extrato que já está todo no app ainda
-        // serve pra conciliar o saldo e pra excluir o que sumiu dele — só não há o que lançar.
-        var temConciliacao = saldosBanco.Count > 0 || opcoesConciliacao.SaldoBancoInformado.HasValue || opcoesConciliacao.ExcluirAusentes.Count > 0;
-        if (aImportar.Count == 0 && (conta.Tipo == "CartaoCredito" || !temConciliacao))
-            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS,
-                "Nenhuma transação nova para importar no intervalo selecionado — todas já foram importadas antes.");
 
         var conciliaveis = IdentificarConciliaveis(aImportar, registros);
         var candidatosDuplicata = IdentificarCandidatosDuplicata(
@@ -633,6 +686,7 @@ public class ImportacaoService : IImportacaoService
                         RegraCategorizacaoId = categorizadaPorRegra ? regraCorrespondente!.Id : null,
                         PendenteCategorizacao = pendenteEntrada,
                         CategoriaSugerida = sugeridaEntrada,
+                        FaturaId = LancamentoFiltro.PareceRecebimentoDePagamento(t.Descricao) ? null : fatura?.Id,
                     });
                     registro.SaldoFinal += t.Valor;
                 }
@@ -855,6 +909,7 @@ public class ImportacaoService : IImportacaoService
         return new ResultadoImportacaoDto
         {
             TotalIgnoradasPeriodoConferido = ignoradasPeriodoConferido,
+            LinhasDescartadas = plano.Descartadas,
             Conciliacao = conciliacao,
             TotalAusentesExcluidos = totalAusentesExcluidos,
             TotalImportadas = aImportar.Count - conciliadasTransferencia - totalMescladasComManual - totalDuplicatasEntreArquivosIgnoradas,
@@ -1182,6 +1237,14 @@ public class ImportacaoService : IImportacaoService
             await _transferenciaService.ExcluirAsync(transferenciaId.Value, usuarioLogadoId, perfil);
             return new ItemExcluidoInterno(true, null, null);
         }
+
+        // Money Vision ("Pagar fatura criou entrada no cartão sem saída"): pagamento de fatura também
+        // são dois lados de um evento só. Linha do extrato fica (só perde o vínculo) e segue a
+        // exclusão normal abaixo; lado criado pelo app sai junto com o outro.
+        var pagamentoFaturaId = saida?.PagamentoFaturaId ?? entrada?.PagamentoFaturaId;
+        if (pagamentoFaturaId.HasValue && await _faturaCartaoService.ExcluirPagamentoAsync(pagamentoFaturaId.Value, usuarioLogadoId, perfil))
+            return await ExcluirUmLancamentoInternoAsync(conta, itemId, data, usuarioLogadoId, perfil)
+                ?? new ItemExcluidoInterno(false, null, null);
 
         // Reabre qualquer título (em qualquer conta do cliente) cuja baixa foi vinculada a este
         // lançamento, em vez de gerar um lançamento novo — ver RegistroService/ContaProvisionada.
@@ -1515,19 +1578,31 @@ public class ImportacaoService : IImportacaoService
     private static (HashSet<int> JaImportadas, HashSet<Guid> ItensCasados) CasarComRazao(
         List<TransacaoParseada> parseadas, List<RegistroDiario> registrosAtivos, List<TransacaoImportada> historico)
     {
+        var (jaImportadas, casados, _) = CasarComRazaoDetalhado(parseadas, registrosAtivos, historico);
+        return (jaImportadas, casados);
+    }
+
+    // Casamento devolve também qual lançamento reivindicou cada linha (índice → item), pra a tela
+    // dizer "duplicata de X" em vez de uma mensagem genérica.
+    private static (HashSet<int> JaImportadas, HashSet<Guid> ItensCasados, Dictionary<int, Guid> Casamento) CasarComRazaoDetalhado(
+        List<TransacaoParseada> parseadas, List<RegistroDiario> registrosAtivos, List<TransacaoImportada> historico)
+    {
         var jaImportadas = new HashSet<int>();
         var casados = new HashSet<Guid>();
+        var casamento = new Dictionary<int, Guid>();
+        // Data = data da linha no arquivo (compra), DataGravada = dia onde o item está.
         var itens = registrosAtivos
-            .SelectMany(r => r.Entradas.Select(e => (r.Data, Tipo: "Entrada", e.Id, e.Valor, e.Descricao, e.FitId))
-                .Concat(r.Saidas.Select(s => (r.Data, Tipo: "Saida", s.Id, s.Valor, s.Descricao, s.FitId))))
+            .SelectMany(r => r.Entradas.Select(e => (Data: r.Data, Tipo: "Entrada", e.Id, e.Valor, e.Descricao, e.FitId, DataGravada: r.Data))
+                .Concat(r.Saidas.Select(s => (Data: s.DataCompraOriginal ?? r.Data, Tipo: "Saida", s.Id, s.Valor, s.Descricao, s.FitId, DataGravada: r.Data))))
             .ToList();
-        var deArquivoSemFitId = IdentificarItensDeArquivoSemFitId(itens.Where(i => i.FitId == null).Select(i => (i.Data, i.Tipo, i.Id, i.Valor, i.Descricao)), historico);
+        var deArquivoSemFitId = IdentificarItensDeArquivoSemFitId(itens.Where(i => i.FitId == null).Select(i => (i.DataGravada, i.Tipo, i.Id, i.Valor, i.Descricao)), historico);
 
         var porFitId = itens.Where(i => i.FitId != null).GroupBy(i => (i.Tipo, i.FitId!)).ToDictionary(g => g.Key, g => g.Select(i => i.Id).ToList());
         foreach (var t in parseadas.Where(t => t.FitId != null))
         {
             if (!porFitId.TryGetValue((t.Tipo, t.FitId!), out var ids)) continue;
             jaImportadas.Add(t.Indice);
+            casamento[t.Indice] = ids[0];
             foreach (var id in ids) casados.Add(id);
         }
 
@@ -1535,8 +1610,8 @@ public class ImportacaoService : IImportacaoService
         // mesmo dia (dois Pix iguais, dois Ubers) só viram duplicata até o limite de quantas já
         // existem no razão; a partir daí, as extras do arquivo entram como novas.
         Dictionary<TChave, Queue<Guid>> Fila<TChave>(
-            Func<(DateOnly Data, string Tipo, Guid Id, decimal Valor, string Descricao, string? FitId), bool> filtro,
-            Func<(DateOnly Data, string Tipo, Guid Id, decimal Valor, string Descricao, string? FitId), TChave> chave) where TChave : notnull =>
+            Func<(DateOnly Data, string Tipo, Guid Id, decimal Valor, string Descricao, string? FitId, DateOnly DataGravada), bool> filtro,
+            Func<(DateOnly Data, string Tipo, Guid Id, decimal Valor, string Descricao, string? FitId, DateOnly DataGravada), TChave> chave) where TChave : notnull =>
             itens.Where(i => !casados.Contains(i.Id) && filtro(i))
                 .GroupBy(chave)
                 .ToDictionary(g => g.Key, g => new Queue<Guid>(g.Select(i => i.Id)));
@@ -1549,6 +1624,7 @@ public class ImportacaoService : IImportacaoService
                 var id = ids.Dequeue();
                 if (!casados.Add(id)) continue;
                 jaImportadas.Add(t.Indice);
+                casamento[t.Indice] = id;
                 return true;
             }
             return false;
@@ -1559,11 +1635,11 @@ public class ImportacaoService : IImportacaoService
         var deArquivoPorValor = Fila(i => deArquivoSemFitId.Contains(i.Id), i => (i.Data, i.Tipo, Math.Round(i.Valor, 2)));
 
         foreach (var t in parseadas.Where(t => !jaImportadas.Contains(t.Indice)))
-            Reivindicar(t.FitId == null ? todos : deExtrato, ChaveOcorrencia(t.Data, t.Tipo, t.Valor, t.Descricao), t);
+            Reivindicar(t.FitId == null ? todos : deExtrato, ChaveOcorrencia(t.DataArquivo, t.Tipo, t.Valor, t.Descricao), t);
         foreach (var t in parseadas.Where(t => t.FitId != null && !jaImportadas.Contains(t.Indice)))
-            Reivindicar(deArquivoPorValor, (t.Data, t.Tipo, Math.Round(t.Valor, 2)), t);
+            Reivindicar(deArquivoPorValor, (t.DataArquivo, t.Tipo, Math.Round(t.Valor, 2)), t);
 
-        return (jaImportadas, casados);
+        return (jaImportadas, casados, casamento);
     }
 
     // Lançamentos sem FITID que vieram de planilha: cada linha da auditoria (não ignorada) "cobre"

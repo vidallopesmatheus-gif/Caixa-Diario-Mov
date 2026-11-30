@@ -89,10 +89,8 @@ public class ImportacaoServiceParcelamentoIntegracaoTests
             },
         });
 
-        // "01/04/2026" é a data da COMPRA original (planilha real do C6) — não dá mais pra
-        // isolar essa linha filtrando por dataInicio/dataFim nessa data: a parcela (numero=7 > 1)
-        // é reancorada pro fechamento da fatura ANTES do filtro (ver ReancorarParcelasNaFatura),
-        // então importa o arquivo inteiro, igual uma importação real.
+        // "01/04/2026" é a data da COMPRA original (planilha real do C6); a parcela vai pro
+        // vencimento da fatura depois do filtro de período (ver ImportacaoService.Planejar).
         var csv = "Data;Descricao;Valor\n01/04/2026;MercadoLivre - parcela 7/7;100,00\n";
         var arquivo = CriarArquivoTexto("fatura.csv", csv);
 
@@ -106,13 +104,78 @@ public class ImportacaoServiceParcelamentoIntegracaoTests
         var parcelamento = Assert.Single(resultado.ParcelamentosDetectados);
         Assert.Equal("Quitado", parcelamento.Status);
 
-        // A compra entrou na data de fechamento da fatura (13/10/2026), não em 01/04 — a data
-        // original fica preservada só pra exibição.
+        // A compra entrou no vencimento da fatura (20/10/2026), não em 01/04 — a data original
+        // fica preservada só pra exibição.
         var registros = await registroRepo.ListarPorContaAsync(contaId);
         var itemParcela = registros.SelectMany(r => r.Saidas).Single(s => s.Descricao.Contains("MercadoLivre"));
         var registroDaParcela = registros.Single(r => r.Saidas.Contains(itemParcela));
-        Assert.Equal(new DateOnly(2026, 10, 13), registroDaParcela.Data);
+        Assert.Equal(new DateOnly(2026, 10, 20), registroDaParcela.Data); // vencimento da fatura
         Assert.Equal(new DateOnly(2026, 4, 1), itemParcela.DataCompraOriginal);
+    }
+
+    // Reteste 22/11 (fatura Nubank, vence 06/11, fecha 29/10): o modal propõe 29/09 → 23/10 (datas
+    // do arquivo). As linhas que não são parcela já estavam no app; as parcelas são da compra de
+    // 29/09. Antes, a parcela ia pro fechamento ANTES do filtro, saía do período e a importação
+    // dizia "todas já foram importadas" enquanto a prévia contava as parcelas como novas.
+    private const string FaturaNubank =
+        "Data;Descricao;Valor\n" +
+        "29/09/2026;Loja A - Parcela 2/5;50,00\n" +
+        "29/09/2026;Loja B - Parcela 3/6;70,00\n" +
+        "29/09/2026;Loja C - Parcela 1/3;30,00\n" +
+        "05/10/2026;Mercado;120,00\n" +
+        "23/10/2026;Uber;19,95\n";
+
+    private static async Task<(AppDbContext Context, RegistroRepository Registros, ImportacaoService Sut, ContaBancaria Conta)> CenarioNubankAsync()
+    {
+        var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var registroRepo = new RegistroRepository(context);
+        var conta = CriarCartao(Guid.NewGuid(), Guid.NewGuid());
+        var sut = CriarSut(context, registroRepo, new FaturaRepository(context), conta,
+            new ParcelamentoDeteccaoService(new ParcelamentoRepository(context), registroRepo));
+        foreach (var (data, descricao, valor) in new[] { (new DateOnly(2026, 10, 5), "Mercado", 120m), (new DateOnly(2026, 10, 23), "Uber", 19.95m) })
+            await registroRepo.AdicionarAsync(new RegistroDiario
+            {
+                Id = Guid.NewGuid(), ClienteId = conta.ClienteId, ContaBancariaId = conta.Id, Data = data,
+                Saidas = new() { new ItemFinanceiroSaida { Id = Guid.NewGuid(), Descricao = descricao, Valor = valor, Categoria = "Outros" } },
+            });
+        return (context, registroRepo, sut, conta);
+    }
+
+    [Fact]
+    public async Task ImportarArquivoAsync_PeriodoPadraoDoModal_ImportaAsParcelasNoVencimentoIgualAPrevia()
+    {
+        var (context, registros, sut, conta) = await CenarioNubankAsync();
+        using var _ = context;
+        var (inicio, fim, vencimento) = (new DateOnly(2026, 9, 29), new DateOnly(2026, 10, 23), new DateOnly(2026, 11, 6));
+
+        var previa = await sut.PreviewAsync(conta.Id, conta.ClienteId, "cliente", CriarArquivoTexto("nubank.csv", FaturaNubank),
+            inicio, fim, dataVencimentoFatura: vencimento);
+        var resultado = await sut.ImportarArquivoAsync(conta.Id, conta.ClienteId, "cliente", CriarArquivoTexto("nubank.csv", FaturaNubank),
+            inicio, fim, banco: "Nubank", dataVencimentoFatura: vencimento, dataFechamentoFatura: new DateOnly(2026, 10, 29));
+
+        Assert.Equal((3, 3), (previa.TotalNovas, resultado.TotalImportadas));
+        var parcelas = (await registros.ListarPorContaAsync(conta.Id)).SelectMany(r => r.Saidas.Select(sd => (r.Data, Item: sd)))
+            .Where(x => x.Item.NumeroParcela.HasValue).ToList();
+        Assert.Equal(3, parcelas.Count);
+        Assert.All(parcelas, p => Assert.Equal((vencimento, (DateOnly?)inicio), (p.Data, p.Item.DataCompraOriginal)));
+    }
+
+    [Fact]
+    public async Task ImportarArquivoAsync_ReimportarAMesmaFatura_DizQuaisJaEstavamNoAppENaoDuplica()
+    {
+        var (context, registros, sut, conta) = await CenarioNubankAsync();
+        using var _ = context;
+        async Task Importar() => await sut.ImportarArquivoAsync(conta.Id, conta.ClienteId, "cliente",
+            CriarArquivoTexto("nubank.csv", FaturaNubank), new DateOnly(2026, 9, 29), new DateOnly(2026, 10, 23),
+            banco: "Nubank", dataVencimentoFatura: new DateOnly(2026, 11, 6));
+        await Importar();
+
+        var ex = await Assert.ThrowsAsync<CaixaDiario.API.Exceptions.ApiException>(Importar);
+
+        Assert.Equal("Nenhuma linha nova para importar: 5 já importada(s).", ex.Message);
+        var descartadas = Assert.IsType<List<CaixaDiario.API.DTOs.Importacao.LinhaDescartadaDto>>(ex.Detalhes);
+        Assert.Contains(descartadas, d => d.Descricao == "Loja A - Parcela 2/5" && d.Detalhe == "já importada: \"Loja A - Parcela 2/5\" em 06/11/2026");
+        Assert.Equal(5, (await registros.ListarPorContaAsync(conta.Id)).SelectMany(r => r.Saidas).Count());
     }
 
     [Fact]

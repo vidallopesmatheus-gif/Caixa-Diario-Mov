@@ -166,8 +166,8 @@ public class RegistroService : IRegistroService
             var contasPagarAntes = existente.ContasPagar;
 
             existente.Inicio = inicio;
-            existente.Entradas = DeduplicarPorId(dto.Entradas.Select(MapItemDto).ToList(), e => e.Id);
-            existente.Saidas = DeduplicarPorId(dto.Saidas.Select(MapSaidaDto).ToList(), s => s.Id);
+            existente.Entradas = PreservarVinculos(existente.Entradas, DeduplicarPorId(dto.Entradas.Select(MapItemDto).ToList(), e => e.Id));
+            existente.Saidas = PreservarVinculos(existente.Saidas, DeduplicarPorId(dto.Saidas.Select(MapSaidaDto).ToList(), s => s.Id));
             existente.ContasReceber = AplicarBaixaAutomatica(MesclarContas(contasReceberAntes, contasReceberEntrada), dto.Data);
             existente.ContasPagar = AplicarBaixaAutomatica(MesclarContas(contasPagarAntes, contasPagarEntrada), dto.Data);
             DesmarcarDuplicatas(existente.ContasReceber, referenciasReceber);
@@ -598,6 +598,59 @@ public class RegistroService : IRegistroService
         if (LancamentoFiltro.EhAjusteConciliacao(tipoCusto))
             throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS,
                 "Ajuste de conciliação não é reclassificável — se ele não faz mais sentido, desfaça o ajuste.");
+    }
+
+    // Money Vision ("Pagar fatura criou entrada no cartão sem saída"): o Caixa só conhece parte dos
+    // campos de um lançamento — o que o servidor vinculou (pagamento/fatura, meta, financiamento,
+    // contrapartida provisória) vem sempre do que já estava gravado, nunca some num save.
+    internal static List<ItemFinanceiro> PreservarVinculos(List<ItemFinanceiro> antes, List<ItemFinanceiro> novos)
+    {
+        var porId = antes.Where(a => a.Id != Guid.Empty).GroupBy(a => a.Id).ToDictionary(g => g.Key, g => g.First());
+        foreach (var n in novos)
+        {
+            if (!porId.TryGetValue(n.Id, out var a)) continue;
+            n.PagamentoFaturaId = a.PagamentoFaturaId;
+            n.FaturaId = a.FaturaId;
+            n.Provisoria = a.Provisoria;
+            n.AjusteConfirmado = a.AjusteConfirmado;
+            n.ContrapartidaConfirmada = a.ContrapartidaConfirmada;
+        }
+        GarantirPagamentosDeFatura(antes.Select(a => (a.Id, a.Descricao, a.Valor, a.PagamentoFaturaId)), novos.Select(n => (n.Id, n.Valor)));
+        return novos;
+    }
+
+    internal static List<ItemFinanceiroSaida> PreservarVinculos(List<ItemFinanceiroSaida> antes, List<ItemFinanceiroSaida> novos)
+    {
+        var porId = antes.Where(a => a.Id != Guid.Empty).GroupBy(a => a.Id).ToDictionary(g => g.Key, g => g.First());
+        foreach (var n in novos)
+        {
+            if (!porId.TryGetValue(n.Id, out var a)) continue;
+            n.PagamentoFaturaId = a.PagamentoFaturaId;
+            n.FaturaId = a.FaturaId;
+            n.DataCompraOriginal = a.DataCompraOriginal;
+            n.OrigemMetaId = a.OrigemMetaId;
+            n.MetaVinculadaId = a.MetaVinculadaId;
+            n.OrigemFinanciamentoId = a.OrigemFinanciamentoId;
+            n.Provisoria = a.Provisoria;
+            n.AjusteConfirmado = a.AjusteConfirmado;
+            n.ContrapartidaConfirmada = a.ContrapartidaConfirmada;
+        }
+        GarantirPagamentosDeFatura(antes.Select(a => (a.Id, a.Descricao, a.Valor, a.PagamentoFaturaId)), novos.Select(n => (n.Id, n.Valor)));
+        return novos;
+    }
+
+    // Um lado de pagamento de fatura removido ou com outro valor pelo Caixa deixaria o outro lado
+    // sozinho (dinheiro aparecendo no cartão sem sair de conta nenhuma).
+    private static void GarantirPagamentosDeFatura(
+        IEnumerable<(Guid Id, string Descricao, decimal Valor, Guid? PagamentoFaturaId)> antes, IEnumerable<(Guid Id, decimal Valor)> novos)
+    {
+        var valorNovo = novos.GroupBy(n => n.Id).ToDictionary(g => g.Key, g => g.First().Valor);
+        foreach (var a in antes.Where(a => a.PagamentoFaturaId.HasValue))
+        {
+            if (valorNovo.TryGetValue(a.Id, out var v) && v == a.Valor) continue;
+            throw new ApiException(400, CodigoRetorno.DADOS_INVALIDOS,
+                $"\"{a.Descricao}\" é pagamento de fatura — para excluir, use o extrato da conta (os dois lados saem juntos).");
+        }
     }
 
     private static ItemFinanceiro MapItemDto(ItemFinanceiroDto d) =>

@@ -13,7 +13,28 @@ export interface FaturaCartao {
   valorPago: number
   saldoDevedor: number
   quantidadeCompras: number
+  // Estornos/créditos do arquivo da fatura — já descontados de valorTotal.
+  quantidadeEstornos: number
+  valorEstornos: number
   status: 'Aberta' | 'Fechada' | 'Parcial' | 'Paga'
+  // Transferências que já chegaram no cartão no ciclo da fatura, com valor parecido — oferecer
+  // "Vincular o pagamento de 05/10" antes de pagar de novo.
+  pagamentosExistentes: PagamentoExistente[]
+  // Entraram no cartão sem sair de conta nenhuma — não abatem a fatura.
+  pagamentosSemOrigem: PagamentoSemOrigem[]
+}
+
+export interface PagamentoExistente {
+  lancamentoId: string
+  data: string
+  valor: number
+  descricao: string
+}
+
+export interface PagamentoSemOrigem {
+  pagamentoId: string
+  data: string
+  valor: number
 }
 
 export interface PagamentoFatura {
@@ -41,7 +62,17 @@ function mapFatura(raw: any): FaturaCartao {
     valorPago: raw.valorPago ?? 0,
     saldoDevedor: raw.saldoDevedor ?? 0,
     quantidadeCompras: raw.quantidadeCompras ?? 0,
+    quantidadeEstornos: raw.quantidadeEstornos ?? 0,
+    valorEstornos: raw.valorEstornos ?? 0,
     status: raw.status,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    pagamentosExistentes: (raw.pagamentosExistentes ?? []).map((p: any) => ({
+      lancamentoId: p.lancamentoId, data: p.data, valor: p.valor ?? 0, descricao: p.descricao ?? '',
+    })),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    pagamentosSemOrigem: (raw.pagamentosSemOrigem ?? []).map((p: any) => ({
+      pagamentoId: p.pagamentoId, data: p.data, valor: p.valor ?? 0,
+    })),
   }
 }
 
@@ -105,6 +136,39 @@ export const vincularPagamentoFatura = async (dto: {
     }),
   })
   return mapPagamento(res.dados)
+}
+
+/** Liga à fatura uma transferência que já chegou no cartão — nenhum lançamento novo. */
+export const vincularPagamentoExistente = async (contaCartaoId: string, fatura: FaturaCartao, pagamento: PagamentoExistente): Promise<void> => {
+  await apiFetch<ApiResponse<unknown>>(`/api/faturas-cartao/${contaCartaoId}/vincular-existente`, {
+    method: 'POST',
+    body: JSON.stringify({
+      FaturaId: fatura.id, Competencia: fatura.competencia, LancamentoId: pagamento.lancamentoId, Data: pagamento.data,
+    }),
+  })
+}
+
+/** Pagamento sem origem: informa a conta de onde o dinheiro saiu. */
+export const informarOrigemPagamento = async (pagamentoId: string, contaOrigemId: string): Promise<void> => {
+  await apiFetch<ApiResponse<unknown>>(`/api/faturas-cartao/pagamentos/${pagamentoId}/origem`, {
+    method: 'POST',
+    body: JSON.stringify({ ContaOrigemId: contaOrigemId }),
+  })
+}
+
+export const juntarFaturas = async (contaCartaoId: string, faturaMantidaId: string, faturaRemovidaId: string): Promise<void> => {
+  await apiFetch<ApiResponse<null>>(`/api/faturas-cartao/${contaCartaoId}/juntar`, {
+    method: 'POST',
+    body: JSON.stringify({ FaturaMantidaId: faturaMantidaId, FaturaRemovidaId: faturaRemovidaId }),
+  })
+}
+
+/** Define o banco de uma fatura (a virtual, sem banco, vira fatura real); junta com a do mesmo mês. */
+export const definirBancoFatura = async (contaCartaoId: string, fatura: FaturaCartao, banco: string): Promise<void> => {
+  await apiFetch<ApiResponse<null>>(`/api/faturas-cartao/${contaCartaoId}/definir-banco`, {
+    method: 'POST',
+    body: JSON.stringify({ FaturaId: fatura.id, Competencia: fatura.competencia, Banco: banco }),
+  })
 }
 
 export const desvincularPagamentoFatura = async (id: string): Promise<void> => {

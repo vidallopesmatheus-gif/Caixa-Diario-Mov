@@ -442,11 +442,22 @@ export interface ResumoImportacao {
   /** Linhas novas com data no período conferido da conta — não entram na importação. */
   travadoAte?: string
   linhasEmPeriodoTravado?: LinhaDiagnostico[]
+  /** O que fica de fora e por quê — mesma decisão da importação. */
+  linhasDescartadas?: LinhaDescartada[]
+}
+
+export interface LinhaDescartada {
+  data: string // data da linha no arquivo (parcela: a da compra)
+  descricao: string
+  valor: number
+  motivo: 'Duplicata' | 'ForaDoPeriodo' | 'PeriodoConferido'
+  detalhe: string
 }
 
 export interface ResultadoImportacao {
   totalImportadas: number
   totalIgnoradasPeriodoConferido?: number
+  linhasDescartadas?: LinhaDescartada[]
   totalPendentesCategorizacao: number
   totalCategorizadasPorRegra: number
   totalConciliadasTransferencia: number

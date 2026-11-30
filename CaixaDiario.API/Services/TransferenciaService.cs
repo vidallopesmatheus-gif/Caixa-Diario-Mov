@@ -19,6 +19,7 @@ public class TransferenciaService : ITransferenciaService
     private readonly ITransacaoImportadaRepository? _importRepo;
     private static readonly System.Globalization.CultureInfo PtBr = new("pt-BR");
     private readonly IPeriodoExtratoRepository? _periodoRepo;
+    private readonly IPagamentoFaturaRepository? _pagamentoFaturaRepo;
 
     public TransferenciaService(
         ITransferenciaRepository transferenciaRepo,
@@ -27,8 +28,10 @@ public class TransferenciaService : ITransferenciaService
         IAuditService auditService,
         AppDbContext context,
         ITransacaoImportadaRepository? importRepo = null,
-        IPeriodoExtratoRepository? periodoRepo = null)
+        IPeriodoExtratoRepository? periodoRepo = null,
+        IPagamentoFaturaRepository? pagamentoFaturaRepo = null)
     {
+        _pagamentoFaturaRepo = pagamentoFaturaRepo;
         _transferenciaRepo = transferenciaRepo;
         _contaRepo = contaRepo;
         _registroRepo = registroRepo;
@@ -233,6 +236,13 @@ public class TransferenciaService : ITransferenciaService
             regDestino.SaldoFinal -= itemDestino.Valor;
             regDestino.SalvoEm = DateTime.UtcNow;
             await _registroRepo.AtualizarAsync(regDestino);
+        }
+
+        // Transferência que pagava uma fatura: sem ela, o pagamento não abate mais nada.
+        foreach (var pagamentoId in new[] { itemOrigem?.PagamentoFaturaId, itemDestino?.PagamentoFaturaId }.OfType<Guid>().Distinct())
+        {
+            var pagamento = _pagamentoFaturaRepo != null ? await _pagamentoFaturaRepo.ObterPorIdAsync(pagamentoId) : null;
+            if (pagamento != null) await _pagamentoFaturaRepo!.RemoverAsync(pagamento);
         }
 
         await _transferenciaRepo.RemoverAsync(transferencia);

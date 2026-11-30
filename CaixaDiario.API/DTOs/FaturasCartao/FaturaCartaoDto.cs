@@ -15,6 +15,14 @@ public class FaturaCartaoDto
     public decimal ValorPago { get; set; }
     public decimal SaldoDevedor { get; set; }
     public int QuantidadeCompras { get; set; }
+    // Estornos/créditos que vieram no arquivo da fatura — já descontados de ValorTotal.
+    public int QuantidadeEstornos { get; set; }
+    public decimal ValorEstornos { get; set; }
     // "Aberta" (ciclo ainda não fechou) | "Fechada" (fechou, nada pago) | "Parcial" (pago < total) | "Paga"
     public string Status { get; set; } = string.Empty;
+    // Transferências pro cartão no ciclo (fechamento → vencimento + 10 dias), com valor parecido e
+    // ainda sem fatura — a tela oferece vincular antes de criar um pagamento novo.
+    public List<PagamentoExistenteDto> PagamentosExistentes { get; set; } = new();
+    // Pagamentos que entraram no cartão sem sair de conta nenhuma — não abatem a fatura.
+    public List<PagamentoSemOrigemDto> PagamentosSemOrigem { get; set; } = new();
 }

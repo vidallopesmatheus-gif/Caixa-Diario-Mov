@@ -2,8 +2,11 @@ import { useState, useEffect, useCallback } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
 import { listarContasBancarias } from '../../api/contasBancarias'
-import { listarFaturasCartao, pagarFatura } from '../../api/faturasCartao'
-import type { FaturaCartao } from '../../api/faturasCartao'
+import {
+  definirBancoFatura, desvincularPagamentoFatura, informarOrigemPagamento, juntarFaturas, listarBancosCartao,
+  listarFaturasCartao, pagarFatura, vincularPagamentoExistente,
+} from '../../api/faturasCartao'
+import type { FaturaCartao, PagamentoExistente, PagamentoSemOrigem } from '../../api/faturasCartao'
 import { fmtBRL, todayISO } from '../../utils/format'
 import Modal from '../../components/shared/Modal'
 import type { ContaBancaria } from '../../types'
@@ -37,6 +40,23 @@ function fmtCompetencia(competencia: string): string {
   return `${nomes[Number(mes) - 1]}/${ano}`
 }
 
+// "Sem banco informado" (fatura virtual) ou o texto "Não informado" que já foi gravado como banco.
+function semBanco(f: FaturaCartao): boolean {
+  return !f.banco || /^n[aã]o informado$/i.test(f.banco.trim())
+}
+
+function rotuloVincular(p: PagamentoExistente): string {
+  return `Vincular o pagamento de ${fmtDate(p.data).slice(0, 5)} (${fmtBRL(p.valor)})`
+}
+
+// Money Vision ("C6 10/2026 dividida em duas"): outra fatura do mesmo banco com a mesma competência
+// ou o mesmo mês de vencimento é, quase sempre, a mesma fatura do banco partida.
+function mesmaFaturaDoBanco(f: FaturaCartao, faturasDoBanco: FaturaCartao[]): FaturaCartao | undefined {
+  if (!f.id) return undefined
+  return faturasDoBanco.find(o => o.id && o.id !== f.id
+    && (o.competencia === f.competencia || o.dataVencimento.slice(0, 7) === f.dataVencimento.slice(0, 7)))
+}
+
 /** Item 9: tela dedicada listando as faturas de um cartão (aberta/fechada/paga), ciclo a ciclo —
  * reaproveita a mesma API já usada no modal "Pagamento de fatura" do Caixa. */
 export default function ClientFaturasCartaoPage({ clienteIdOverride }: Props) {
@@ -51,6 +71,9 @@ export default function ClientFaturasCartaoPage({ clienteIdOverride }: Props) {
   const [loading, setLoading] = useState(true)
   const [msg, setMsg] = useState('')
   const [pagarAlvo, setPagarAlvo] = useState<FaturaCartao | null>(null)
+  const [origemAlvo, setOrigemAlvo] = useState<PagamentoSemOrigem | null>(null)
+  const [bancoAlvo, setBancoAlvo] = useState<FaturaCartao | null>(null)
+  const [executando, setExecutando] = useState(false)
 
   const carregar = useCallback(async () => {
     if (!clienteId || !contaId) return
@@ -72,6 +95,20 @@ export default function ClientFaturasCartaoPage({ clienteIdOverride }: Props) {
   }, [clienteId, contaId])
 
   useEffect(() => { carregar() }, [carregar])
+
+  async function executar(acao: () => Promise<void>, sucesso: string) {
+    setExecutando(true)
+    setMsg('')
+    try {
+      await acao()
+      await carregar()
+      setMsg(sucesso)
+    } catch (e: unknown) {
+      setMsg(e instanceof Error ? e.message : 'Erro ao atualizar a fatura.')
+    } finally {
+      setExecutando(false)
+    }
+  }
 
   if (loading) return <p style={{ color: 'var(--tx3)' }}>Carregando...</p>
 
@@ -119,6 +156,7 @@ export default function ClientFaturasCartaoPage({ clienteIdOverride }: Props) {
                     </div>
                     <div className="cb-conta-meta">
                       Fecha {fmtDate(f.dataFechamento)} · Vence {fmtDate(f.dataVencimento)} · {f.quantidadeCompras} compra(s)
+                      {f.quantidadeEstornos > 0 && <> · {f.quantidadeEstornos} estorno(s) (−{fmtBRL(f.valorEstornos)})</>}
                     </div>
                     <div className="cb-conta-resumo-mes">
                       Total: {fmtBRL(f.valorTotal)}
@@ -128,11 +166,44 @@ export default function ClientFaturasCartaoPage({ clienteIdOverride }: Props) {
                   <div className={`cb-conta-saldo ${f.saldoDevedor > 0 ? 'val-red' : 'val-green'}`}>
                     {fmtBRL(f.saldoDevedor)}
                   </div>
-                  {f.status !== 'Paga' && (
+                  {(f.status !== 'Paga' || semBanco(f)) && (
                     <div className="cb-conta-acoes">
-                      <button className="cb-btn-editar" onClick={() => setPagarAlvo(f)}>Pagar</button>
+                      {semBanco(f) && <button className="cb-btn-editar" onClick={() => setBancoAlvo(f)}>Definir banco</button>}
+                      {f.status !== 'Paga' && <button className="cb-btn-editar" onClick={() => setPagarAlvo(f)}>Pagar</button>}
                     </div>
                   )}
+                  {f.pagamentosSemOrigem.map(p => (
+                    <div key={p.pagamentoId} className="cd-msg cd-msg-aviso" role="alert" style={{ width: '100%' }}>
+                      ⚠️ Pagamento de {fmtBRL(p.valor)} em {fmtDate(p.data)} entrou no cartão sem sair de conta nenhuma — não abate a fatura.{' '}
+                      <button className="cb-btn-editar" disabled={executando} onClick={() => setOrigemAlvo(p)}>De onde saiu?</button>{' '}
+                      <button className="cb-btn-editar" disabled={executando}
+                        onClick={() => executar(() => desvincularPagamentoFatura(p.pagamentoId), 'Pagamento sem origem excluído.')}>
+                        Excluir
+                      </button>
+                    </div>
+                  ))}
+                  {f.status !== 'Paga' && f.pagamentosExistentes.map(p => (
+                    <div key={p.lancamentoId} className="cb-conta-acoes" style={{ width: '100%' }}>
+                      <button className="cb-btn-editar" disabled={executando}
+                        onClick={() => executar(() => vincularPagamentoExistente(contaId!, f, p), 'Pagamento vinculado à fatura.')}>
+                        {rotuloVincular(p)}
+                      </button>
+                    </div>
+                  ))}
+                  {(() => {
+                    const outra = mesmaFaturaDoBanco(f, faturasDoBanco)
+                    // Só uma das duas mostra o botão (a primeira da lista fica, a outra entra nela).
+                    if (!outra || faturasDoBanco.indexOf(outra) < faturasDoBanco.indexOf(f)) return null
+                    return (
+                      <div className="cb-conta-acoes" style={{ width: '100%' }}>
+                        <span style={{ fontSize: 12, color: 'var(--tx3)' }}>Parece a mesma fatura de {fmtCompetencia(outra.competencia)} ({fmtBRL(outra.valorTotal)}).</span>{' '}
+                        <button className="cb-btn-editar" disabled={executando}
+                          onClick={() => executar(() => juntarFaturas(contaId!, f.id!, outra.id!), 'Faturas juntadas.')}>
+                          Juntar as duas
+                        </button>
+                      </div>
+                    )
+                  })()}
                 </div>
               ))}
             </div>
@@ -147,6 +218,32 @@ export default function ClientFaturasCartaoPage({ clienteIdOverride }: Props) {
           contasOrigem={contasOrigem}
           onClose={() => setPagarAlvo(null)}
           onPago={async () => { setPagarAlvo(null); await carregar() }}
+        />
+      )}
+
+      {bancoAlvo && contaId && (
+        <DefinirBancoModal
+          contaCartaoId={contaId}
+          fatura={bancoAlvo}
+          onClose={() => setBancoAlvo(null)}
+          onConfirmar={banco => {
+            const alvo = bancoAlvo
+            setBancoAlvo(null)
+            executar(() => definirBancoFatura(contaId, alvo, banco), `Banco da fatura definido: ${banco}.`)
+          }}
+        />
+      )}
+
+      {origemAlvo && (
+        <OrigemPagamentoModal
+          pagamento={origemAlvo}
+          contasOrigem={contasOrigem}
+          onClose={() => setOrigemAlvo(null)}
+          onConfirmar={contaOrigemId => {
+            const alvo = origemAlvo
+            setOrigemAlvo(null)
+            executar(() => informarOrigemPagamento(alvo.pagamentoId, contaOrigemId), 'Conta de origem informada.')
+          }}
         />
       )}
     </>
@@ -165,6 +262,19 @@ function PagarFaturaModal({ contaCartaoId, fatura, contasOrigem, onClose, onPago
   const [valorDisplay, setValorDisplay] = useState(fmtNum(fatura.saldoDevedor))
   const [erro, setErro] = useState('')
   const [salvando, setSalvando] = useState(false)
+
+  const handleVincular = async (p: PagamentoExistente) => {
+    setErro('')
+    setSalvando(true)
+    try {
+      await vincularPagamentoExistente(contaCartaoId, fatura, p)
+      onPago()
+    } catch (e: unknown) {
+      setErro(e instanceof Error ? e.message : 'Erro ao vincular o pagamento.')
+    } finally {
+      setSalvando(false)
+    }
+  }
 
   const handlePagar = async () => {
     setErro('')
@@ -192,9 +302,19 @@ function PagarFaturaModal({ contaCartaoId, fatura, contasOrigem, onClose, onPago
       </>
     }>
       {erro && <div className="cd-msg cd-msg-aviso">{erro}</div>}
+      {fatura.pagamentosExistentes.length > 0 && (
+        <div className="cd-msg" style={{ marginBottom: 12 }}>
+          Já existe uma transferência para o cartão neste ciclo — se foi ela que pagou, vincule em vez de pagar de novo:
+          {fatura.pagamentosExistentes.map(p => (
+            <div key={p.lancamentoId} style={{ marginTop: 6 }}>
+              <button className="cb-btn-editar" onClick={() => handleVincular(p)} disabled={salvando}>{rotuloVincular(p)}</button>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="inp-group">
-        <label>Conta de origem</label>
-        <select value={contaOrigemId} onChange={e => setContaOrigemId(e.target.value)}>
+        <label htmlFor="pagar-conta-origem">Conta de origem</label>
+        <select id="pagar-conta-origem" value={contaOrigemId} onChange={e => setContaOrigemId(e.target.value)}>
           <option value="">Selecione...</option>
           {contasOrigem.map(c => <option key={c.id} value={c.id}>{c.nome}</option>)}
         </select>
@@ -213,6 +333,64 @@ function PagarFaturaModal({ contaCartaoId, fatura, contasOrigem, onClose, onPago
             onBlur={() => setValorDisplay(fmtNum(parseBRL(valorDisplay)))}
           />
         </div>
+      </div>
+    </Modal>
+  )
+}
+
+function OrigemPagamentoModal({ pagamento, contasOrigem, onClose, onConfirmar }: {
+  pagamento: PagamentoSemOrigem
+  contasOrigem: ContaBancaria[]
+  onClose: () => void
+  onConfirmar: (contaOrigemId: string) => void
+}) {
+  const [contaOrigemId, setContaOrigemId] = useState('')
+  return (
+    <Modal open title={`De onde saiu o pagamento de ${fmtBRL(pagamento.valor)}?`} onClose={onClose} footer={
+      <>
+        <button className="btn-cancel" onClick={onClose}>Cancelar</button>
+        <button className="btn-primary" disabled={!contaOrigemId} onClick={() => onConfirmar(contaOrigemId)}>Confirmar</button>
+      </>
+    }>
+      <p style={{ fontSize: 13, color: 'var(--tx2)', marginBottom: 12 }}>
+        Em {fmtDate(pagamento.data)}. Se a saída já está no extrato da conta, ela é reaproveitada; senão, é lançada.
+      </p>
+      <div className="inp-group">
+        <label htmlFor="origem-conta">Conta de origem</label>
+        <select id="origem-conta" value={contaOrigemId} onChange={e => setContaOrigemId(e.target.value)}>
+          <option value="">Selecione...</option>
+          {contasOrigem.map(c => <option key={c.id} value={c.id}>{c.nome}</option>)}
+        </select>
+      </div>
+    </Modal>
+  )
+}
+
+function DefinirBancoModal({ contaCartaoId, fatura, onClose, onConfirmar }: {
+  contaCartaoId: string
+  fatura: FaturaCartao
+  onClose: () => void
+  onConfirmar: (banco: string) => void
+}) {
+  const [banco, setBanco] = useState('')
+  const [bancos, setBancos] = useState<string[]>([])
+  useEffect(() => { listarBancosCartao(contaCartaoId).then(setBancos).catch(() => setBancos([])) }, [contaCartaoId])
+  return (
+    <Modal open title={`Banco da fatura de ${fmtCompetencia(fatura.competencia)}`} onClose={onClose} footer={
+      <>
+        <button className="btn-cancel" onClick={onClose}>Cancelar</button>
+        <button className="btn-primary" disabled={!banco.trim()} onClick={() => onConfirmar(banco.trim())}>Confirmar</button>
+      </>
+    }>
+      <p style={{ fontSize: 13, color: 'var(--tx2)', marginBottom: 12 }}>
+        Se esse banco já tem a fatura deste mês, as duas viram uma só.
+      </p>
+      <div className="inp-group">
+        <label htmlFor="definir-banco">Banco</label>
+        <input id="definir-banco" list="definir-banco-opcoes" value={banco} onChange={e => setBanco(e.target.value)} />
+        <datalist id="definir-banco-opcoes">
+          {bancos.filter(b => !/^n[aã]o informado$/i.test(b)).map(b => <option key={b} value={b} />)}
+        </datalist>
       </div>
     </Modal>
   )

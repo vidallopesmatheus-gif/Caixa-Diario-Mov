@@ -16,6 +16,8 @@ import {
   obterHistoricoSaldoMensal,
 } from '../../api/contasBancarias'
 import { previewExtrato, importarExtrato, categorizarPendentes, excluirLancamento, excluirLote } from '../../api/importacao'
+import { ApiError } from '../../api/client'
+import LinhasDescartadas from '../../components/conciliacao/LinhasDescartadas'
 import type { DuplicataProvavel, SaldoMensal } from '../../api/contasBancarias'
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
 import type { ResolucaoDuplicata } from '../../api/importacao'
@@ -41,7 +43,7 @@ import ReabrirPeriodoModal, { AvisoPeriodoConferido, SeloPeriodoConferido } from
 import { diaTravado, erroPeriodoConferido, motivoDiaTravado, type ErroPeriodoConferido } from '../../utils/periodoConferido'
 import { obterCoberturaExtrato, registrarSaldoBanco } from '../../api/conciliacaoSaldo'
 import { ehAjusteConciliacao } from '../../utils/lancamentos'
-import type { ContaBancaria, LancamentoExtrato, ContaProvisionada, MetaAnual, ResumoImportacao, ResultadoImportacao, Categorias, CategoriaAdmin, CoberturaExtrato } from '../../types'
+import type { ContaBancaria, LancamentoExtrato, ContaProvisionada, MetaAnual, ResumoImportacao, ResultadoImportacao, Categorias, CategoriaAdmin, CoberturaExtrato, LinhaDescartada } from '../../types'
 import './ClientContas.css'
 import './ClientContaDetalhe.css'
 import './ClientContasBancarias.css'
@@ -112,6 +114,8 @@ export default function ClientContaDetalhePage() {
   const [arquivoImportar, setArquivoImportar] = useState<File | null>(null)
   // Money Vision ("travar o período até o saldo conferido"): 409 do servidor e o modal de reabrir.
   const [erroTrava, setErroTrava] = useState<ErroPeriodoConferido | null>(null)
+  // Linhas que a importação recusou (com o motivo de cada uma) — o 400 traz a lista em "detalhes".
+  const [descartadasNoErro, setDescartadasNoErro] = useState<LinhaDescartada[]>([])
   const [reabrirAlvo, setReabrirAlvo] = useState<{ dataSugerida?: string } | null>(null)
   const [resumoImportacao, setResumoImportacao] = useState<ResumoImportacao | null>(null)
   const [previewCarregando, setPreviewCarregando] = useState(false)
@@ -331,6 +335,11 @@ export default function ClientContaDetalhePage() {
   function handleAlterarVencimentoFatura(valor: string) {
     setDataVencimentoFatura(valor)
     if (!competenciaEditadaManualmente && valor) setCompetenciaFatura(valor.slice(0, 7))
+    // As parcelas vão pro vencimento: recalcula a prévia com ele (mesma decisão da importação).
+    if (valor && contaId && arquivoImportar)
+      previewExtrato(contaId, arquivoImportar, {
+        dataInicio: dataInicioImport, dataFim: dataFimImport, inverterSinaisManualmente, dataVencimentoFatura: valor,
+      }).then(setResumoImportacao).catch(() => {})
   }
 
   async function handleAlterarIntervaloImportacao(novoInicio: string, novoFim: string) {
@@ -341,7 +350,7 @@ export default function ClientContaDetalhePage() {
     try {
       setResolucoesDuplicatas({})
       setResumoImportacao(await previewExtrato(contaId, arquivoImportar, {
-        dataInicio: novoInicio, dataFim: novoFim, inverterSinaisManualmente,
+        dataInicio: novoInicio, dataFim: novoFim, inverterSinaisManualmente, dataVencimentoFatura: dataVencimentoFatura || undefined,
       }))
     } catch (e: unknown) {
       mostrarErro(e, 'Erro ao calcular resumo da importação.')
@@ -357,6 +366,7 @@ export default function ClientContaDetalhePage() {
     try {
       setResumoImportacao(await previewExtrato(contaId, arquivoImportar, {
         dataInicio: dataInicioImport, dataFim: dataFimImport, inverterSinaisManualmente: valor,
+        dataVencimentoFatura: dataVencimentoFatura || undefined,
       }))
     } catch (e: unknown) {
       mostrarErro(e, 'Erro ao recalcular o resumo da importação.')
@@ -369,6 +379,7 @@ export default function ClientContaDetalhePage() {
     if (!contaId || !arquivoImportar) return
     setImportando(true)
     setMsg('')
+    setDescartadasNoErro([])
     try {
       // Só manda as que o usuário trocou do padrão — índice ausente já é Mesclar no backend.
       const resolucoes: ResolucaoDuplicata[] = Object.entries(resolucoesDuplicatas).map(([indice, acao]) => ({
@@ -404,6 +415,8 @@ export default function ClientContaDetalhePage() {
       carregarExtrato()
     } catch (e: unknown) {
       mostrarErro(e, 'Erro ao importar extrato.')
+      // O JSON do erro já vem no formato de LinhaDescartada (camelCase).
+      if (e instanceof ApiError && Array.isArray(e.detalhes)) setDescartadasNoErro(e.detalhes as unknown as LinhaDescartada[])
     } finally {
       setImportando(false)
     }
@@ -1168,6 +1181,7 @@ export default function ClientContaDetalhePage() {
           {resultadoImportacao.conciliacao?.conciliado && (
             <div><strong>✅ Conciliado com o banco até {fmtDate(resultadoImportacao.conciliacao.data)}</strong></div>
           )}
+          <LinhasDescartadas linhas={resultadoImportacao.linhasDescartadas ?? []} titulo="Ficaram de fora" />
           {(resultadoImportacao.totalIgnoradasPeriodoConferido ?? 0) > 0 && (
             <div>🔒 {resultadoImportacao.totalIgnoradasPeriodoConferido} linha(s) do período conferido ficaram de fora.</div>
           )}
@@ -1871,10 +1885,10 @@ export default function ClientContaDetalhePage() {
       <Modal
         open={modalImportar}
         title="⬆️ Importar extrato"
-        onClose={() => setModalImportar(false)}
+        onClose={() => { if (!importando) setModalImportar(false) }}
         footer={
           <>
-            <button className="btn-cancel" onClick={() => setModalImportar(false)}>Cancelar</button>
+            <button className="btn-cancel" onClick={() => setModalImportar(false)} disabled={importando}>Cancelar</button>
             <button
               className="btn-confirm"
               onClick={handleConfirmarImportacao}
@@ -2019,6 +2033,17 @@ export default function ClientContaDetalhePage() {
               )
             })}
           </div>
+        )}
+
+        {importando && (
+          <div className="cd-msg" role="status">⏳ Importando… pode levar alguns segundos, não feche esta janela.</div>
+        )}
+        {descartadasNoErro.length > 0 && <LinhasDescartadas linhas={descartadasNoErro} titulo="Não entraram" />}
+        {!previewCarregando && resumoImportacao && (
+          <LinhasDescartadas
+            linhas={(resumoImportacao.linhasDescartadas ?? []).filter(l => l.motivo !== 'PeriodoConferido')}
+            titulo="Não serão importadas"
+          />
         )}
 
         {!previewCarregando && resumoImportacao && (resumoImportacao.linhasEmPeriodoTravado ?? []).length > 0 && (

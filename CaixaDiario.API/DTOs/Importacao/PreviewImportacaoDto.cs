@@ -10,6 +10,8 @@ public class PreviewImportacaoDto
     public int TotalEncontradas { get; set; }
     public int TotalJaImportadas { get; set; }
     public int TotalNovas { get; set; }
+    // O que fica de fora e por quê (mesma função da importação — ver ImportacaoService.Planejar).
+    public List<LinhaDescartadaDto> LinhasDescartadas { get; set; } = new();
     // Das "novas", quantas vão conciliar com uma contrapartida provisória de Transferência em vez
     // de virar lançamento novo de verdade (já estão incluídas em TotalNovas, não somar de novo).
     public int TotalConciliarAoImportar { get; set; }

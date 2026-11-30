@@ -119,7 +119,7 @@ test('lembra o último número de parcelas usado da vez anterior', () => {
 test('1ª parcela do cartão usa o vencimento da fatura aberta do cartão escolhido', async () => {
   const cartao = criarContaCartao()
   vi.mocked(faturasCartaoApi.listarFaturasCartao).mockResolvedValue([
-    { id: 'f1', banco: 'Nubank', competencia: '2026-11', dataFechamento: '2026-11-01', dataVencimento: '2026-11-10', valorTotal: 0, valorPago: 0, saldoDevedor: 0, quantidadeCompras: 0, status: 'Aberta' },
+    { id: 'f1', banco: 'Nubank', competencia: '2026-11', dataFechamento: '2026-11-01', dataVencimento: '2026-11-10', valorTotal: 0, valorPago: 0, saldoDevedor: 0, quantidadeCompras: 0, quantidadeEstornos: 0, valorEstornos: 0, status: 'Aberta', pagamentosExistentes: [], pagamentosSemOrigem: [] },
   ])
   render(<ConquistarMetaModal meta={criarMeta()} contasBancarias={[cartao]} onClose={vi.fn()} onConquistada={vi.fn()} />)
 
